@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opengame"
+version = "1.0.0"
+description = "Open-source macOS Windows game compatibility layer and bottle manager"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+opengame = "opengame.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["opengame*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
