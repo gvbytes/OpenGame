@@ -1,6 +1,6 @@
 cask "opengame" do
-  version "1.0.4"
-  sha256 "01e0df84d4404a041a37b7e068cd82e77fc7c5cd73c0ddeef011a9529b93b794"
+  version "1.0.5"
+  sha256 "d78b4034d28673e9abf304ae78c0fc854b01262087c70cab92ecd846ba966f00"
 
   url "https://github.com/gvbytes/OpenGame/releases/download/v#{version}/OpenGame-macOS-arm64.dmg"
   name "OpenGame"

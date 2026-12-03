@@ -8,6 +8,7 @@ import plistlib
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from opengame.bottle import BottleError, BottleManager
@@ -172,6 +173,74 @@ def _merge_unique_args(existing: list[str], profile_args: list[str]) -> list[str
     return merged
 
 
+def _needs_steam_cef_watcher(bottle_dir: Path) -> bool:
+    """Return True if Steam's 64-bit CEF helper isn't shimmed yet (e.g. fresh bootstrapper install)."""
+    from opengame.cef_shim import SHIM_SIZE
+
+    drive_c = bottle_dir / "drive_c"
+    for rel in (
+        "Program Files (x86)/Steam/bin/cef/cef.win64/steamwebhelper.exe",
+        "Program Files/Steam/bin/cef/cef.win64/steamwebhelper.exe",
+    ):
+        p = drive_c / rel
+        if p.is_file() and p.stat().st_size == SHIM_SIZE:
+            return False
+    return True
+
+
+def _spawn_steam_cef_shim_watcher(bottle_dir: Path, timeout_seconds: float = 180.0) -> None:
+    """Spawn a short-lived detached watcher that shims steamwebhelper.exe right after Steam self-updates.
+
+    On a fresh Steam install, SteamSetup.exe only installs the bootstrapper (`steam.exe`).
+    During first launch (or after a Steam client update), Steam downloads and extracts
+    `bin/cef/cef.win64/steamwebhelper.exe` and launches it immediately. This watcher
+    detects the newly extracted binary, applies the `--in-process-gpu` shim, and terminates
+    any unshimmed `steamwebhelper.exe` so Steam auto-restarts it through the shim.
+    """
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    watcher_code = (
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from opengame.cef_shim import install_cef_shim_in_bottle\n"
+        "bdir = Path(sys.argv[2])\n"
+        "deadline = time.monotonic() + float(sys.argv[3])\n"
+        "while time.monotonic() < deadline:\n"
+        "    time.sleep(1.0)\n"
+        "    n = install_cef_shim_in_bottle(bdir)\n"
+        "    if n > 0:\n"
+        "        # If Steam already spawned the unshimmed steamwebhelper.exe, terminate it\n"
+        "        # so Steam immediately respawns it through our newly installed shim.\n"
+        "        try:\n"
+        "            out = subprocess.check_output(['ps', '-eo', 'pid=,args='], text=True)\n"
+        "            for line in out.splitlines():\n"
+        "                low = line.lower()\n"
+        "                if 'steamwebhelper.exe' in low and 'steamwebhelper_real.exe' not in low:\n"
+        "                    pid_str = line.strip().split(None, 1)[0]\n"
+        "                    if pid_str.isdigit():\n"
+        "                        os.kill(int(pid_str), signal.SIGTERM)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "        win64 = bdir / 'drive_c/Program Files (x86)/Steam/bin/cef/cef.win64/steamwebhelper.exe'\n"
+        "        if win64.is_file() and win64.stat().st_size == 8704:\n"
+        "            break\n"
+    )
+    watcher_env = dict(os.environ)
+    watcher_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", watcher_code, pkg_root, str(bottle_dir), str(timeout_seconds)],
+            env=watcher_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def run_in_bottle(
     manager: BottleManager,
     bottle_name: str,
@@ -249,6 +318,10 @@ def run_in_bottle(
             "OPENGAME_CEF_FLAGS",
             "--in-process-gpu --disable-gpu --disable-gpu-compositing --disable-accelerated-video-decode --no-sandbox",
         )
+        if not wait:
+            _spawn_steam_cef_shim_watcher(
+                bdir, timeout_seconds=180.0 if _needs_steam_cef_watcher(bdir) else 45.0
+            )
     manager.ensure_rockstar_compat(config, runtime=runtime, env=env)
     wine_target, final_args = _wrap_virtual_desktop(
         bottle_name, config.virtual_desktop and not wait, wine_target, final_args
