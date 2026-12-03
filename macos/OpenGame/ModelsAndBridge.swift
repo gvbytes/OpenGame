@@ -282,19 +282,22 @@ final class OpenGameState: ObservableObject {
         return false
     }
 
-    func watchAndActivateWineWindow(previousPIDs: Set<Int32>, timeoutSeconds: Double = 14.0) {
+    func watchAndActivateWineWindow(previousPIDs: Set<Int32>, timeoutSeconds: Double = 45.0) {
         Task { [weak self] in
             let deadline = Date().addingTimeInterval(timeoutSeconds)
+            var activatedPIDs = previousPIDs
             var fallbackActivated = false
             while Date() < deadline {
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 let nowPIDs = Self.realWineWindowPIDs()
-                let fresh = nowPIDs.filter { !previousPIDs.contains($0) }
+                let fresh = nowPIDs.filter { !activatedPIDs.contains($0) }
                 if !fresh.isEmpty {
                     let ok = self?.focusRunningWineWindow(preferredPIDs: fresh) ?? false
                     if ok {
+                        activatedPIDs.formUnion(fresh)
                         await self?.refreshBottleStatuses()
-                        return
+                        // Keep watching for follow-up child windows (e.g. steamwebhelper.exe
+                        // spawning after Steam's bootstrapper update window closes).
                     }
                 } else if !fallbackActivated && !nowPIDs.isEmpty && deadline.timeIntervalSinceNow < timeoutSeconds - 2.0 {
                     fallbackActivated = self?.focusRunningWineWindow(preferredPIDs: nowPIDs) ?? false
