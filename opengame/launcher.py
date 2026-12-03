@@ -11,7 +11,14 @@ import subprocess
 from pathlib import Path
 
 from opengame.bottle import BottleError, BottleManager
-from opengame.runtime import build_wine_env, posix_to_win_path, select_runtime, win_to_posix_path
+from opengame.runtime import (
+    OPENGAME_CX24_NAME,
+    build_wine_env,
+    discover_runtimes,
+    posix_to_win_path,
+    select_runtime,
+    win_to_posix_path,
+)
 from opengame.shortcuts import _default_compat_args, ensure_exe_icon_png, parse_lnk_file
 
 
@@ -190,6 +197,16 @@ def run_in_bottle(
         raise BottleError(
             "No Wine gaming runtime installed. Click 'Install Gaming Runtime' first."
         )
+
+    # EpicGamesLauncher (UE5 + CEF3 90) crashes inside libcef.dll under wine-11.0;
+    # automatically use opengame-winecx-24.0.7 when available.
+    if "epicgameslauncher.exe" in target.lower() and runtime.name != OPENGAME_CX24_NAME:
+        for cand in discover_runtimes(runtimes_dir=manager.runtimes_dir):
+            if cand.name == OPENGAME_CX24_NAME:
+                runtime = cand
+                base_config.runtime_name = OPENGAME_CX24_NAME
+                manager.save_config(base_config)
+                break
 
     _ensure_launcher_ini_tweaks(bdir, target)
     from opengame.cef_shim import install_cef_shim_in_bottle

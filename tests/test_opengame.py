@@ -304,16 +304,20 @@ class OpenGameCoreTests(unittest.TestCase):
         assert steam_entry is not None
         self.assertEqual(
             steam_entry.launch_args,
-            ("-noverifyfiles", "-no-cef-sandbox"),
+            ("-noverifyfiles", "-no-cef-sandbox", "-cef-disable-gpu", "-cef-disable-gpu-compositing"),
         )
         self.assertEqual(steam_entry.graphics_backend, GraphicsBackend.D3DMETAL)
         self.assertFalse(steam_entry.virtual_desktop)
+
+        epic_entry = get_store_entry("epic")
+        assert epic_entry is not None
+        self.assertEqual(epic_entry.runtime_name, "opengame-winecx-24.0.7")
 
         for path_str in ("steam.exe", r"C:\Program Files (x86)\Steam\steam.exe"):
             args = _default_compat_args(Path(path_str))
             self.assertEqual(
                 args,
-                ["-noverifyfiles", "-no-cef-sandbox"],
+                ["-noverifyfiles", "-no-cef-sandbox", "-cef-disable-gpu", "-cef-disable-gpu-compositing"],
             )
 
         bdir = self.bottles_root / "SteamCompat"
@@ -345,7 +349,7 @@ class OpenGameCoreTests(unittest.TestCase):
         )
         self.assertEqual(
             resolved_args,
-            ["-noverifyfiles", "-no-cef-sandbox", "steam://open/main"],
+            ["-noverifyfiles", "-cef-disable-gpu", "-cef-disable-gpu-compositing", "-no-cef-sandbox", "steam://open/main"],
         )
 
         cfg = self.manager.create_bottle("SteamCompat", initialize_wine=False)

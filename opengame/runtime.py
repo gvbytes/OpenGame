@@ -583,7 +583,9 @@ def build_wine_env(
                 str(d) for d in (runtime.dxmt_wine_dir, runtime.d3dmetal_wine_dir) if d is not None
             ]
             if prepend_dirs:
-                env["WINEDLLPATH_PREPEND"] = ":".join(prepend_dirs)
+                joined = ":".join(prepend_dirs)
+                env["WINEDLLPATH_PREPEND"] = joined
+                env["WINEDLLPATH"] = f"{joined}:{env['WINEDLLPATH']}"
         if runtime.dxmt_wine_dir:
             if config.enable_dlss:
                 env["DXMT_ENABLE_NVEXT"] = "1"
@@ -599,6 +601,7 @@ def build_wine_env(
             env["WINEDLLPATH_DXMT"] = str(runtime.dxmt_wine_dir)
         else:
             env["WINEDLLPATH_PREPEND"] = str(runtime.dxmt_wine_dir)
+            env["WINEDLLPATH"] = f"{runtime.dxmt_wine_dir}:{env['WINEDLLPATH']}"
         env["DXMT_ENABLE_NVEXT"] = "1" if config.enable_dlss else "0"
 
     elif config.graphics_backend == GraphicsBackend.D3DMETAL and runtime.d3dmetal_wine_dir:
@@ -606,6 +609,7 @@ def build_wine_env(
             env["WINEDLLPATH_D3DMETAL"] = str(runtime.d3dmetal_wine_dir)
         else:
             env["WINEDLLPATH_PREPEND"] = str(runtime.d3dmetal_wine_dir)
+            env["WINEDLLPATH"] = f"{runtime.d3dmetal_wine_dir}:{env['WINEDLLPATH']}"
         if runtime.d3dmetal_ext_dir:
             libd3d = runtime.d3dmetal_ext_dir / "libd3dshared.dylib"
             if libd3d.is_file():
@@ -617,6 +621,7 @@ def build_wine_env(
             env["WINEDLLPATH_DXVK"] = str(runtime.dxvk_wine_dir)
         else:
             env["WINEDLLPATH_PREPEND"] = str(runtime.dxvk_wine_dir)
+            env["WINEDLLPATH"] = f"{runtime.dxvk_wine_dir}:{env['WINEDLLPATH']}"
         cache_dir = bottle_dir / ".cache" / "dxvk"
         cache_dir.mkdir(parents=True, exist_ok=True)
         env["DXVK_STATE_CACHE_PATH"] = str(cache_dir)

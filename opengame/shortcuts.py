@@ -275,6 +275,8 @@ def _default_compat_args(exe_path: Path) -> list[str]:
         return [
             "-noverifyfiles",
             "-no-cef-sandbox",
+            "-cef-disable-gpu",
+            "-cef-disable-gpu-compositing",
         ]
     return []
 

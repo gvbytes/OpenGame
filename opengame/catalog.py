@@ -10,6 +10,7 @@ from opengame.launcher import run_in_bottle
 from opengame.models import GraphicsBackend, SyncMode, WindowsVersion
 from opengame.progress import emit_progress
 from opengame.runtime import (
+    OPENGAME_CX24_NAME,
     OPENGAME_WINE11_NAME,
     default_cache_dir,
     download_with_progress,
@@ -75,7 +76,12 @@ STORE_CATALOG: list[StoreEntry] = [
         default_bottle="Steam",
         graphics_backend=GraphicsBackend.D3DMETAL,
         installer_args=("/S",),
-        launch_args=("-noverifyfiles", "-no-cef-sandbox"),
+        launch_args=(
+            "-noverifyfiles",
+            "-no-cef-sandbox",
+            "-cef-disable-gpu",
+            "-cef-disable-gpu-compositing",
+        ),
         executable_hints=(
             "drive_c/Program Files (x86)/Steam/steam.exe",
             "drive_c/Program Files/Steam/steam.exe",
@@ -97,6 +103,7 @@ STORE_CATALOG: list[StoreEntry] = [
         default_bottle="EpicGames",
         graphics_backend=GraphicsBackend.DXMT,
         virtual_desktop=True,
+        runtime_name=OPENGAME_CX24_NAME,
         is_msi=True,
         installer_args=("/qn", "/norestart"),
         launch_args=(
