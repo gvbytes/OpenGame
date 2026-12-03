@@ -43,8 +43,10 @@ MACOS_CORE_FONTS = (
     "Comic Sans MS.ttf",
 )
 
-_WINDOWS_FONT_REG_LINES = tuple(
-    f'"{fname.removesuffix(".ttf")} (TrueType)"="{fname}"' for fname in MACOS_CORE_FONTS
+_WINDOWS_FONT_REG_LINES = (
+    *(f'"{fname.removesuffix(".ttf")} (TrueType)"="{fname}"' for fname in MACOS_CORE_FONTS),
+    '"Segoe UI (TrueType)"="Tahoma.ttf"',
+    '"Segoe UI Bold (TrueType)"="Tahoma Bold.ttf"',
 )
 
 _ROCKSTAR_SPLIT_DXVK_DLLS = ("dxgi.dll", "d3d11.dll", "d3d10core.dll")
@@ -259,6 +261,47 @@ class BottleManager:
             rt,
             reg_env,
             ["Windows Registry Editor Version 5.00", "", *_steam_webhelper_reg_lines()],
+        )
+        return True
+
+    def ensure_core_fonts_registered(
+        self, config: BottleConfig, runtime=None, env: dict[str, str] | None = None
+    ) -> bool:
+        """Ensure DirectWrite Core Fonts (especially Tahoma) remain registered in system.reg.
+
+        Wine's macOS driver can overwrite HKLM\\...\\CurrentVersion\\Fonts on the first GUI
+        run after bottle creation, causing Chromium/CEF DirectWrite font lookup to return
+        NULL for Tahoma and crash libcef.dll (0x0000000000000010).
+        """
+        bdir = self.bottle_path(config.name)
+        sys_reg = bdir / "system.reg"
+        if not sys_reg.is_file():
+            return False
+        if "Tahoma.ttf" in sys_reg.read_text(encoding="utf-8", errors="ignore"):
+            return False
+        rt = runtime or select_runtime(config, runtimes_dir=self.runtimes_dir)
+        if rt is None:
+            return False
+        self.bridge_macos_fonts(bdir)
+        reg_env = env if env is not None else build_wine_env(bdir, config, rt)
+        self._apply_reg_lines(
+            bdir,
+            rt,
+            reg_env,
+            [
+                "Windows Registry Editor Version 5.00",
+                "",
+                r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]",
+                '"Segoe UI"="Tahoma"',
+                '"Segoe UI Semibold"="Tahoma Bold"',
+                '"Segoe UI Bold"="Tahoma Bold"',
+                '"MS Shell Dlg"="Tahoma"',
+                '"MS Shell Dlg 2"="Tahoma"',
+                "",
+                r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]",
+                *_WINDOWS_FONT_REG_LINES,
+                "",
+            ],
         )
         return True
 

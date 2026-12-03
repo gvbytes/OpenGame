@@ -241,6 +241,8 @@ def run_in_bottle(
     if extra_env:
         env.update(extra_env)
 
+    if not wait:
+        manager.ensure_core_fonts_registered(config, runtime=runtime, env=env)
     if ntpath.basename(wine_target).lower() == "steam.exe" or ntpath.basename(target).lower() == "steam.exe":
         manager.ensure_steam_webhelper_compat(config, runtime=runtime, env=env)
         env.setdefault(
