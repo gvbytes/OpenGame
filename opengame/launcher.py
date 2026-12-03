@@ -13,7 +13,7 @@ from pathlib import Path
 
 from opengame.bottle import BottleError, BottleManager
 from opengame.runtime import (
-    OPENGAME_CX24_NAME,
+    OPENGAME_WINE11_NAME,
     build_wine_env,
     discover_runtimes,
     posix_to_win_path,
@@ -241,6 +241,47 @@ def _spawn_steam_cef_shim_watcher(bottle_dir: Path, timeout_seconds: float = 180
         pass
 
 
+def _ensure_epic_online_services(bdir: Path, runtime, env: dict[str, str]) -> None:
+    """Install Epic Online Services if bundled in the bottle and not yet installed.
+
+    Epic Games Launcher requires EpicOnlineServicesHost.exe (>= 5.7.0) to install,
+    update, or uninstall games (otherwise it blocks with Error Code II-E1007).
+    EpicOnlineServicesInstaller.exe requires ADVAPI32.TreeSetNamedSecurityInfoW,
+    which is implemented in opengame-wine-11.0.
+    """
+    eos_host_candidates = (
+        bdir / "drive_c/Program Files (x86)/Epic Games/Epic Online Services/service/EpicOnlineServicesHost.exe",
+        bdir / "drive_c/Program Files/Epic Games/Epic Online Services/service/EpicOnlineServicesHost.exe",
+    )
+    if any(p.is_file() for p in eos_host_candidates):
+        return
+    eos_installer = None
+    for rel in (
+        "drive_c/Program Files/Epic Games/Launcher/Portal/Extras/EOS/EpicOnlineServicesInstaller.exe",
+        "drive_c/Program Files (x86)/Epic Games/Launcher/Portal/Extras/EOS/EpicOnlineServicesInstaller.exe",
+    ):
+        cand = bdir / rel
+        if cand.is_file():
+            eos_installer = cand
+            break
+    if eos_installer is None:
+        return
+    try:
+        subprocess.run(
+            [str(runtime.wine_bin), posix_to_win_path(eos_installer, bdir)],
+            env=env,
+            cwd=str(eos_installer.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            timeout=90,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def run_in_bottle(
     manager: BottleManager,
     bottle_name: str,
@@ -267,13 +308,13 @@ def run_in_bottle(
             "No Wine gaming runtime installed. Click 'Install Gaming Runtime' first."
         )
 
-    # EpicGamesLauncher (UE5 + CEF3 90) crashes inside libcef.dll under wine-11.0;
-    # automatically use opengame-winecx-24.0.7 when available.
-    if "epicgameslauncher.exe" in target.lower() and runtime.name != OPENGAME_CX24_NAME:
+    # EpicGamesLauncher + Epic Online Services require ADVAPI32.TreeSetNamedSecurityInfoW
+    # (implemented in opengame-wine-11.0) so game installs don't fail with II-E1007.
+    if "epicgameslauncher.exe" in target.lower() and runtime.name != OPENGAME_WINE11_NAME:
         for cand in discover_runtimes(runtimes_dir=manager.runtimes_dir):
-            if cand.name == OPENGAME_CX24_NAME:
+            if cand.name == OPENGAME_WINE11_NAME:
                 runtime = cand
-                base_config.runtime_name = OPENGAME_CX24_NAME
+                base_config.runtime_name = OPENGAME_WINE11_NAME
                 manager.save_config(base_config)
                 break
 
@@ -312,6 +353,8 @@ def run_in_bottle(
 
     if not wait:
         manager.ensure_core_fonts_registered(config, runtime=runtime, env=env)
+        if "epicgameslauncher.exe" in target.lower():
+            _ensure_epic_online_services(bdir, runtime, env)
     if ntpath.basename(wine_target).lower() == "steam.exe" or ntpath.basename(target).lower() == "steam.exe":
         manager.ensure_steam_webhelper_compat(config, runtime=runtime, env=env)
         env.setdefault(

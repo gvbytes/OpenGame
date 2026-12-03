@@ -311,7 +311,7 @@ class OpenGameCoreTests(unittest.TestCase):
 
         epic_entry = get_store_entry("epic")
         assert epic_entry is not None
-        self.assertEqual(epic_entry.runtime_name, "opengame-winecx-24.0.7")
+        self.assertEqual(epic_entry.runtime_name, "opengame-wine-11.0")
 
         for path_str in ("steam.exe", r"C:\Program Files (x86)\Steam\steam.exe"):
             args = _default_compat_args(Path(path_str))
