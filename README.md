@@ -63,13 +63,20 @@ Under the hood, OpenGame wires together several open-source and Apple translatio
 
 ## Installation
 
-### Download Release DMG
+### Install via Homebrew (Recommended, no Gatekeeper popup)
+```bash
+brew tap gvbytes/opengame https://github.com/gvbytes/OpenGame.git
+brew install --cask gvbytes/opengame/opengame
+```
+
+### Or Download the DMG Manually
 1. Download `OpenGame-macOS-arm64.dmg` from the [Releases](https://github.com/gvbytes/OpenGame/releases) page.
 2. Open the DMG and drag **OpenGame.app** into your **Applications** folder.
-3. Because the app is currently ad-hoc signed (not notarized with a paid Apple Developer certificate), macOS Gatekeeper may warn you on first launch. Right-click **OpenGame.app** and click **Open**, or run:
+3. Because the app is ad-hoc signed, macOS Gatekeeper may block the first launch when downloaded through a browser. Clear the quarantine flag once:
    ```bash
    xattr -cr /Applications/OpenGame.app
    ```
+   Or go to **System Settings > Privacy & Security** and click **Open Anyway**.
 4. Launch OpenGame. If Apple Rosetta 2 is not installed yet, OpenGame will show a one-click button to install it. Click **Install** on Steam or Epic Games Store and OpenGame will handle the rest.
 
 ### Requirements
