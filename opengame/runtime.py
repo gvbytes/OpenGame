@@ -458,6 +458,30 @@ def win_to_posix_path(win_path: str, bottle_dir: Path) -> Path | None:
     return None
 
 
+def _neutral_renderer_path(runtime: RuntimeInfo, slot: str, target: Path) -> Path:
+    """Return a symlink to ``target`` whose path omits backend keywords (dxmt/d3dmetal/dxvk).
+
+    WineCX 24.0.7's ntdll skips WINEDLLPATH_PREPEND entries containing those
+    substrings for certain launcher executables (e.g. EpicGamesLauncher.exe),
+    falling back to WineD3D which fails D3D11 feature-level selection on Apple
+    Silicon. A neutral symlink path lets those launchers use the selected
+    Metal/Vulkan translation layer cleanly.
+    """
+    link = runtime.root / "renderer" / f"active_{slot}"
+    try:
+        if link.is_symlink():
+            if link.resolve() == target.resolve():
+                return link
+            link.unlink()
+        elif link.exists():
+            return target
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        return link
+    except OSError:
+        return target
+
+
 def build_wine_env(
     bottle_dir: Path,
     config: BottleConfig,
@@ -579,9 +603,11 @@ def build_wine_env(
             if runtime.d3dmetal_wine_dir:
                 env["WINEDLLPATH_D3DMETAL"] = str(runtime.d3dmetal_wine_dir)
         else:
-            prepend_dirs = [
-                str(d) for d in (runtime.dxmt_wine_dir, runtime.d3dmetal_wine_dir) if d is not None
-            ]
+            prepend_dirs: list[str] = []
+            if runtime.dxmt_wine_dir:
+                prepend_dirs.append(str(_neutral_renderer_path(runtime, "m11", runtime.dxmt_wine_dir)))
+            if runtime.d3dmetal_wine_dir:
+                prepend_dirs.append(str(_neutral_renderer_path(runtime, "m12", runtime.d3dmetal_wine_dir)))
             if prepend_dirs:
                 joined = ":".join(prepend_dirs)
                 env["WINEDLLPATH_PREPEND"] = joined
@@ -600,16 +626,18 @@ def build_wine_env(
         if runtime.supports_ntdll_backend_vars:
             env["WINEDLLPATH_DXMT"] = str(runtime.dxmt_wine_dir)
         else:
-            env["WINEDLLPATH_PREPEND"] = str(runtime.dxmt_wine_dir)
-            env["WINEDLLPATH"] = f"{runtime.dxmt_wine_dir}:{env['WINEDLLPATH']}"
+            neutral = str(_neutral_renderer_path(runtime, "m11", runtime.dxmt_wine_dir))
+            env["WINEDLLPATH_PREPEND"] = neutral
+            env["WINEDLLPATH"] = f"{neutral}:{env['WINEDLLPATH']}"
         env["DXMT_ENABLE_NVEXT"] = "1" if config.enable_dlss else "0"
 
     elif config.graphics_backend == GraphicsBackend.D3DMETAL and runtime.d3dmetal_wine_dir:
         if runtime.supports_ntdll_backend_vars:
             env["WINEDLLPATH_D3DMETAL"] = str(runtime.d3dmetal_wine_dir)
         else:
-            env["WINEDLLPATH_PREPEND"] = str(runtime.d3dmetal_wine_dir)
-            env["WINEDLLPATH"] = f"{runtime.d3dmetal_wine_dir}:{env['WINEDLLPATH']}"
+            neutral = str(_neutral_renderer_path(runtime, "m12", runtime.d3dmetal_wine_dir))
+            env["WINEDLLPATH_PREPEND"] = neutral
+            env["WINEDLLPATH"] = f"{neutral}:{env['WINEDLLPATH']}"
         if runtime.d3dmetal_ext_dir:
             libd3d = runtime.d3dmetal_ext_dir / "libd3dshared.dylib"
             if libd3d.is_file():
@@ -620,8 +648,9 @@ def build_wine_env(
         if runtime.supports_ntdll_backend_vars:
             env["WINEDLLPATH_DXVK"] = str(runtime.dxvk_wine_dir)
         else:
-            env["WINEDLLPATH_PREPEND"] = str(runtime.dxvk_wine_dir)
-            env["WINEDLLPATH"] = f"{runtime.dxvk_wine_dir}:{env['WINEDLLPATH']}"
+            neutral = str(_neutral_renderer_path(runtime, "vk", runtime.dxvk_wine_dir))
+            env["WINEDLLPATH_PREPEND"] = neutral
+            env["WINEDLLPATH"] = f"{neutral}:{env['WINEDLLPATH']}"
         cache_dir = bottle_dir / ".cache" / "dxvk"
         cache_dir.mkdir(parents=True, exist_ok=True)
         env["DXVK_STATE_CACHE_PATH"] = str(cache_dir)
