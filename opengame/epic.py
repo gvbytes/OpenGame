@@ -201,10 +201,10 @@ def _ensure_epic_bottle(manager: BottleManager, bottle_name: str = DEFAULT_EPIC_
         manager.create_bottle(
             bottle_name,
             windows_version=WindowsVersion.WIN10,
-            graphics_backend=GraphicsBackend.DXMT,
+            graphics_backend=GraphicsBackend.D3DMETAL,
             sync_mode=SyncMode.MSYNC,
             runtime_name=OPENGAME_CX24_NAME,
-            description="Epic Games bottle (OpenGame Wine + DXMT + MSync)",
+            description="Epic Games bottle (OpenGame Wine + D3DMetal + MSync)",
             initialize_wine=True,
         )
     vc_marker = bdir / ".vcrun2022_installed"

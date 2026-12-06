@@ -399,6 +399,111 @@ class BottleManager:
             changed = True
         return changed
 
+    @staticmethod
+    def _epic_portal_win64_dirs(bdir: Path) -> list[Path]:
+        dirs: list[Path] = []
+        for pf in ("Program Files", "Program Files (x86)"):
+            p = bdir / "drive_c" / pf / "Epic Games" / "Launcher" / "Portal" / "Binaries" / "Win64"
+            if (p / "EpicGamesLauncher.exe").is_file():
+                dirs.append(p)
+        return dirs
+
+    def ensure_epic_launcher_compat(
+        self, config: BottleConfig, runtime=None, env: dict[str, str] | None = None
+    ) -> bool:
+        """Isolate DXVK for EpicGamesLauncher.exe when running a D3DMetal/Auto bottle.
+
+        UE5.5 EpicGamesLauncher.exe fails D3D11CreateDevice (0x80004005) under Apple
+        D3DMetal's d3d11.dll, while DX12 games launched from Epic (e.g. Hogwarts Legacy,
+        Alan Wake 2) require D3DMetal's d3d12.dll. Placing native-tagged DXVK DLLs only
+        inside Portal/Binaries/Win64/ with an AppDefaults override scoped exclusively to
+        EpicGamesLauncher.exe keeps the launcher UI crash-free while every child game
+        inherits full Apple D3DMetal (DX11 + DX12).
+        """
+        bdir = self.bottle_path(config.name)
+        portal_dirs = self._epic_portal_win64_dirs(bdir)
+        if not portal_dirs:
+            return False
+
+        rt = runtime or select_runtime(config, runtimes_dir=self.runtimes_dir)
+        needs_split = (
+            config.graphics_backend in (GraphicsBackend.D3DMETAL, GraphicsBackend.AUTO)
+            and rt is not None
+            and rt.dxvk_wine_dir is not None
+            and (rt.dxvk_wine_dir / "x86_64-windows").is_dir()
+        )
+        user_reg = bdir / "user.reg"
+        user_text = user_reg.read_text(encoding="utf-8", errors="ignore") if user_reg.is_file() else ""
+        has_override = r"[Software\\Wine\\AppDefaults\\EpicGamesLauncher.exe\\DllOverrides]" in user_text
+        changed = False
+
+        if needs_split:
+            dxvk_x64 = rt.dxvk_wine_dir / "x86_64-windows"
+            for portal_dir in portal_dirs:
+                for dll_name in _ROCKSTAR_SPLIT_DXVK_DLLS:
+                    src = dxvk_x64 / dll_name
+                    dst = portal_dir / dll_name
+                    if not src.is_file():
+                        continue
+                    src_size = src.stat().st_size
+                    if (
+                        dst.is_file()
+                        and dst.stat().st_size == src_size
+                        and _WINE_BUILTIN_SIG not in dst.read_bytes()[:512]
+                    ):
+                        continue
+                    raw = bytearray(src.read_bytes())
+                    idx = raw.find(_WINE_BUILTIN_SIG)
+                    if idx != -1:
+                        raw[idx : idx + len(_WINE_BUILTIN_SIG)] = b"\x00" * len(_WINE_BUILTIN_SIG)
+                    dst.write_bytes(raw)
+                    changed = True
+
+            if not has_override and rt is not None:
+                reg_env = env if env is not None else build_wine_env(bdir, config, rt)
+                self._apply_reg_lines(
+                    bdir,
+                    rt,
+                    reg_env,
+                    [
+                        "Windows Registry Editor Version 5.00",
+                        "",
+                        r"[HKEY_CURRENT_USER\Software\Wine\AppDefaults\EpicGamesLauncher.exe\DllOverrides]",
+                        '"d3d11"="native,builtin"',
+                        '"dxgi"="native,builtin"',
+                        '"d3d10core"="native,builtin"',
+                        "",
+                    ],
+                )
+                changed = True
+            return changed
+
+        # Clean up isolated launcher DXVK DLLs if bottle is switched to DXMT/DXVK/WineD3D
+        for portal_dir in portal_dirs:
+            for dll_name in _ROCKSTAR_SPLIT_DXVK_DLLS:
+                dst = portal_dir / dll_name
+                if dst.is_file():
+                    try:
+                        dst.unlink()
+                        changed = True
+                    except OSError:
+                        pass
+        if has_override and rt is not None:
+            reg_env = env if env is not None else build_wine_env(bdir, config, rt)
+            self._apply_reg_lines(
+                bdir,
+                rt,
+                reg_env,
+                [
+                    "Windows Registry Editor Version 5.00",
+                    "",
+                    r"[-HKEY_CURRENT_USER\Software\Wine\AppDefaults\EpicGamesLauncher.exe\DllOverrides]",
+                    "",
+                ],
+            )
+            changed = True
+        return changed
+
     def create_bottle(
         self,
         name: str,

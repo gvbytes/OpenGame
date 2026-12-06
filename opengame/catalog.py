@@ -94,14 +94,14 @@ STORE_CATALOG: list[StoreEntry] = [
         description="Alan Wake 2, Rocket League, weekly free drops & Unreal Engine titles.",
         category="Game Store",
         rating="Verified",
-        notes="Pre-configured with prereq-loop bypass, EpicWebHelper in-process GPU shim, and DXMT Metal acceleration.",
+        notes="Pre-configured with prereq-loop bypass, EpicWebHelper in-process GPU shim, and D3DMetal (DX11/DX12) acceleration.",
         installer_url=(
             "https://launcher-public-service-prod06.ol.epicgames.com"
             "/launcher/api/installer/download/EpicGamesLauncherInstaller.msi"
         ),
         installer_filename="EpicGamesLauncherInstaller.msi",
         default_bottle="EpicGames",
-        graphics_backend=GraphicsBackend.DXMT,
+        graphics_backend=GraphicsBackend.D3DMETAL,
         virtual_desktop=True,
         runtime_name=OPENGAME_WINE11_NAME,
         is_msi=True,

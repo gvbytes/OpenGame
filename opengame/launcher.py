@@ -365,6 +365,7 @@ def run_in_bottle(
             _spawn_steam_cef_shim_watcher(
                 bdir, timeout_seconds=180.0 if _needs_steam_cef_watcher(bdir) else 45.0
             )
+    manager.ensure_epic_launcher_compat(config, runtime=runtime, env=env)
     manager.ensure_rockstar_compat(config, runtime=runtime, env=env)
     wine_target, final_args = _wrap_virtual_desktop(
         bottle_name, config.virtual_desktop and not wait, wine_target, final_args

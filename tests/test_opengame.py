@@ -421,10 +421,44 @@ class OpenGameCoreTests(unittest.TestCase):
 
         # Verify all 7 stores are present with expected backends
         store_ids = {s.id: s for s in STORE_CATALOG}
-        for sid in ("steam", "gog", "battlenet", "ea", "ubisoft"):
+        for sid in ("steam", "epic", "gog", "battlenet", "ea", "ubisoft"):
             self.assertEqual(store_ids[sid].graphics_backend, GraphicsBackend.D3DMETAL)
-        self.assertEqual(store_ids["epic"].graphics_backend, GraphicsBackend.DXMT)
         self.assertEqual(store_ids["rockstar"].graphics_backend, GraphicsBackend.WINED3D)
+
+        # Verify split-DXVK isolation for EpicGamesLauncher.exe under D3DMetal
+        epic_cfg = self.manager.create_bottle(
+            "EpicSplitTest", graphics_backend=GraphicsBackend.D3DMETAL, initialize_wine=False
+        )
+        epic_bdir = self.bottles_root / "EpicSplitTest"
+        portal_win64 = epic_bdir / "drive_c/Program Files/Epic Games/Launcher/Portal/Binaries/Win64"
+        portal_win64.mkdir(parents=True, exist_ok=True)
+        (portal_win64 / "EpicGamesLauncher.exe").write_bytes(b"MZ" + b"\x00" * 64)
+        fake_rt_root = self.tmp / "fake-rt-epic"
+        dxvk_x64 = fake_rt_root / "renderer/dxvk/wine/x86_64-windows"
+        dxvk_x64.mkdir(parents=True, exist_ok=True)
+        for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll"):
+            (dxvk_x64 / dll).write_bytes(b"MZ" + b"\x00" * 62 + b"Wine builtin DLL" + b"\x00" * 64)
+        from types import SimpleNamespace
+
+        fake_rt = SimpleNamespace(
+            root=fake_rt_root,
+            dxvk_wine_dir=fake_rt_root / "renderer/dxvk/wine",
+            wine_bin=Path("/usr/bin/true"),
+        )
+        (epic_bdir / "user.reg").write_text(
+            r"[Software\\Wine\\AppDefaults\\EpicGamesLauncher.exe\\DllOverrides]" + "\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(self.manager.ensure_epic_launcher_compat(epic_cfg, runtime=fake_rt, env={}))
+        for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll"):
+            raw = (portal_win64 / dll).read_bytes()
+            self.assertNotIn(b"Wine builtin DLL", raw)
+        # Switching to DXMT cleans up the isolated launcher DLLs
+        epic_cfg.graphics_backend = GraphicsBackend.DXMT
+        (epic_bdir / "user.reg").write_text("", encoding="utf-8")
+        self.assertTrue(self.manager.ensure_epic_launcher_compat(epic_cfg, runtime=fake_rt, env={}))
+        for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll"):
+            self.assertFalse((portal_win64 / dll).exists())
 
         # Simulate multi-store bottle with 64-bit Rockstar/Epic helpers & 32-bit Ubisoft/Battle.net helpers
         self.manager.create_bottle("MultiStore", initialize_wine=False)
