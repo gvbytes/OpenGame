@@ -754,6 +754,68 @@ class OpenGameCoreTests(unittest.TestCase):
             self.assertFalse(self.manager.ensure_rockstar_compat(cfg))
             self.assertEqual(len(applied_regs), 1)
 
+    def test_dynamic_apple_silicon_perf_tuner(self) -> None:
+        from opengame.perf_tuner import (
+            AppleSiliconSpec,
+            auto_tune_bottle_games,
+            bottle_has_dlss_game,
+            classify_apple_silicon_tier,
+        )
+
+        self.assertEqual(classify_apple_silicon_tier("Apple M5", 10, 24), "entry")
+        self.assertEqual(classify_apple_silicon_tier("Apple M4 Pro", 20, 24), "pro")
+        self.assertEqual(classify_apple_silicon_tier("Apple M4 Max", 40, 64), "max")
+
+        self.manager.create_bottle("TuneTest", graphics_backend=GraphicsBackend.D3DMETAL, initialize_wine=False)
+        bdir = self.bottles_root / "TuneTest"
+        cfg_dir = bdir / "drive_c/users/gv/AppData/Local/HogwartsLegacy/Saved/Config/WindowsNoEditor"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        gus = cfg_dir / "GameUserSettings.ini"
+        gus.write_text(
+            "[/Script/Phoenix.PhoenixGameSettings]\r\n"
+            "bEnableRaytracingShadows=True\r\n"
+            "UpscaleMode=AMD_FSR2_Quality\r\n"
+            "AntiAliasingMode=TAA_High\r\n"
+            "GPUConfigPreset=3\r\n"
+            "bUseHDRDisplayOutput=True\r\n"
+            "\r\n"
+            "[ScalabilityGroups]\r\n"
+            "sg.ShadowQuality=3\r\n"
+            "sg.VolumetricsQuality=3\r\n"
+            "sg.TextureQuality=3\r\n"
+            "sg.PopulationQuality=3\r\n",
+            encoding="utf-8",
+        )
+        hl_exe = bdir / "drive_c/Program Files/Epic Games/HogwartsLegacy/HogwartsLegacy.exe"
+        hl_exe.parent.mkdir(parents=True, exist_ok=True)
+        hl_exe.write_bytes(b"MZ" + b"\x00" * 64)
+        self.assertTrue(bottle_has_dlss_game(bdir))
+
+        m5_entry = AppleSiliconSpec(chip="Apple M5", gpu_cores=10, ram_gb=24, tier="entry")
+        tuned = auto_tune_bottle_games(bdir, spec=m5_entry)
+        self.assertEqual(len(tuned), 1)
+        self.assertEqual(tuned[0]["game"], "HogwartsLegacy")
+        self.assertEqual(tuned[0]["texture_pool_mb"], 4096)
+        self.assertTrue(gus.with_name("GameUserSettings.ini.opengame.bak").is_file())
+
+        tuned_text = gus.read_text(encoding="utf-8")
+        self.assertIn("sg.VolumetricsQuality=0", tuned_text)
+        self.assertIn("sg.ShadowQuality=1", tuned_text)
+        self.assertIn("sg.TextureQuality=2", tuned_text)
+        self.assertIn("UpscaleMode=AMD_FSR2_Balanced", tuned_text)
+        self.assertIn("bEnableRaytracingShadows=False", tuned_text)
+
+        eng_text = (cfg_dir / "Engine.ini").read_text(encoding="utf-8")
+        self.assertIn("r.Streaming.PoolSize=4096", eng_text)
+        self.assertIn("D3D12.PSO.DiskCache=1", eng_text)
+
+        # Idempotent: second run must NOT overwrite manual edits unless force=True
+        gus.write_text(tuned_text.replace("sg.ShadowQuality=1", "sg.ShadowQuality=2"), encoding="utf-8")
+        self.assertEqual(auto_tune_bottle_games(bdir, spec=m5_entry), [])
+        self.assertIn("sg.ShadowQuality=2", gus.read_text(encoding="utf-8"))
+        self.assertEqual(len(auto_tune_bottle_games(bdir, spec=m5_entry, force=True)), 1)
+        self.assertIn("sg.ShadowQuality=1", gus.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -342,6 +342,20 @@ def run_in_bottle(
         profile = None
         config = base_config
 
+    if not wait:
+        from opengame.models import GraphicsBackend
+        from opengame.perf_tuner import auto_tune_bottle_games, bottle_has_dlss_game
+
+        auto_tune_bottle_games(bdir)
+        exe_low = ntpath.basename(wine_target).lower()
+        if (
+            exe_low in ("epicgameslauncher.exe", "steam.exe")
+            and config.graphics_backend in (GraphicsBackend.D3DMETAL, GraphicsBackend.AUTO)
+            and not config.enable_dlss
+            and bottle_has_dlss_game(bdir)
+        ):
+            config.enable_dlss = True
+
     if metal_hud is not None:
         config.metal_hud = metal_hud
     if advertise_avx is not None:

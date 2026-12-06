@@ -162,6 +162,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_el.add_argument("app_name")
     p_el.add_argument("--bottle", default="EpicGames")
 
+    p_tune = sub.add_parser("tune", help="Dynamically optimize UE4/UE5 game configs in a bottle for this Mac.")
+    p_tune.add_argument("name", help="Bottle name")
+    p_tune.add_argument("--force", action="store_true", help="Re-apply tuning even if already tuned once")
+
     return parser
 
 
@@ -443,6 +447,35 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "epic-launch":
             print(json.dumps(epic_launch_game(manager, args.app_name, bottle_name=args.bottle), indent=2))
+            return 0
+
+        if args.command == "tune":
+            from opengame.perf_tuner import (
+                auto_tune_bottle_games,
+                bottle_has_dlss_game,
+                detect_apple_silicon,
+            )
+
+            bdir = manager.bottle_path(args.name)
+            spec = detect_apple_silicon()
+            tuned = auto_tune_bottle_games(bdir, spec=spec, force=args.force)
+            has_dlss = bottle_has_dlss_game(bdir)
+            if has_dlss:
+                cfg = manager.load_config(args.name)
+                if not cfg.enable_dlss:
+                    cfg.enable_dlss = True
+                    manager.save_config(cfg)
+            print(
+                json.dumps(
+                    {
+                        "bottle": args.name,
+                        "hardware": spec.to_dict(),
+                        "metalfx_dlss_enabled": has_dlss,
+                        "tuned_games": tuned,
+                    },
+                    indent=2,
+                )
+            )
             return 0
 
     except (BottleError, RuntimeErrorOpenGame) as exc:
