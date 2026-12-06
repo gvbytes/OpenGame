@@ -456,8 +456,11 @@ class BottleManager:
                     idx = raw.find(_WINE_BUILTIN_SIG)
                     if idx != -1:
                         raw[idx : idx + len(_WINE_BUILTIN_SIG)] = b"\x00" * len(_WINE_BUILTIN_SIG)
-                    dst.write_bytes(raw)
-                    changed = True
+                    try:
+                        dst.write_bytes(raw)
+                        changed = True
+                    except OSError:
+                        pass
 
             if not has_override and rt is not None:
                 reg_env = env if env is not None else build_wine_env(bdir, config, rt)

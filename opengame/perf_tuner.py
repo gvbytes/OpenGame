@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -372,13 +373,35 @@ def auto_tune_bottle_games(
             for cfg_sub in ("WindowsNoEditor", "Windows"):
                 gus = game_dir / "Saved" / "Config" / cfg_sub / "GameUserSettings.ini"
                 if gus.is_file():
-                    res = tune_ue_game_config(gus, hw, force=force)
-                    if res is not None:
-                        tuned.append(res)
+                    try:
+                        res = tune_ue_game_config(gus, hw, force=force)
+                        if res is not None:
+                            tuned.append(res)
+                    except OSError:
+                        continue
     return tuned
 
 
-def bottle_has_dlss_game(bottle_dir: Path) -> bool:
+_SKIP_EXE_SCAN_DIRS = frozenset(
+    {
+        "content",
+        "paks",
+        "assets",
+        "movies",
+        "audio",
+        "sound",
+        "saved",
+        "logs",
+        "cache",
+        "shaders",
+        "redist",
+        "_commonredist",
+        ".egstore",
+    }
+)
+
+
+def bottle_has_dlss_game(bottle_dir: Path, *, max_depth: int = 4) -> bool:
     """Return True if a known DLSS/MetalFX-capable DX12 game is installed in ``bottle_dir``."""
     drive_c = bottle_dir / "drive_c"
     if not drive_c.is_dir():
@@ -393,10 +416,14 @@ def bottle_has_dlss_game(bottle_dir: Path) -> bool:
     for root in search_roots:
         if not root.is_dir():
             continue
-        for game_dir in root.iterdir():
-            if not game_dir.is_dir():
-                continue
-            for exe in game_dir.rglob("*.exe"):
-                if exe.name.lower() in DLSS_METALFX_EXE_HINTS:
+        base_depth = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root):
+            depth = len(Path(dirpath).parts) - base_depth
+            for fname in filenames:
+                if fname.lower() in DLSS_METALFX_EXE_HINTS:
                     return True
+            if depth >= max_depth:
+                dirnames.clear()
+            else:
+                dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_EXE_SCAN_DIRS]
     return False

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opengame"
-version = "1.0.0"
+version = "1.0.1"
 description = "Open-source macOS Windows game compatibility layer and bottle manager"
 readme = "README.md"
 license = { text = "MIT" }
