@@ -592,11 +592,19 @@ final class OpenGameState: ObservableObject {
     }
 
     func isStoreInstalled(_ store: StoreItem) -> InstalledApp? {
+        guard store.category != "Dependency", store.id != "vcrun2022" else {
+            return nil
+        }
         guard let b = bottles.first(where: { $0.name.lowercased() == store.default_bottle.lowercased() }),
               let apps = scannedApps[b.name] else {
             return nil
         }
-        return apps.first(where: { $0.kind == "store" || $0.name.lowercased().contains(store.id) })
+        let targetName = store.name.lowercased()
+        let targetID = store.id.lowercased()
+        return apps.first(where: {
+            let appLow = $0.name.lowercased()
+            return appLow == targetName || ($0.kind == "store" && appLow.contains(targetID))
+        })
     }
 
     func installRuntime(force: Bool = false) async {
@@ -644,7 +652,6 @@ final class OpenGameState: ObservableObject {
             _ = try await runCLI(cmd, trackProgress: true)
             await refreshAll()
             selection = .bottle(targetBottle)
-            await scanApps(for: targetBottle)
             statusText = "\(store.name) ready in bottle '\(targetBottle)'"
             if store.id != "vcrun2022" {
                 watchAndActivateWineWindow(previousPIDs: beforePIDs)
@@ -684,7 +691,6 @@ final class OpenGameState: ObservableObject {
             _ = try await runCLI(["run", bottleName, installerPath, "--wait"], trackProgress: false)
             await refreshAll()
             selection = .bottle(bottleName)
-            await scanApps(for: bottleName)
             statusText = "Finished installing \(label)"
         } catch {
             errorBanner = error.localizedDescription
@@ -735,7 +741,7 @@ final class OpenGameState: ObservableObject {
                 cmd.append("--arg=\(arg)")
             }
             let dllPairs = dllOverridesText
-                .split(whereSeparator: { $0.isWhitespace || $0 == ";" || $0 == "," })
+                .split(whereSeparator: { $0.isWhitespace || $0 == ";" })
                 .map(String.init)
                 .filter { $0.contains("=") }
             for pair in dllPairs {
@@ -932,7 +938,7 @@ final class OpenGameState: ObservableObject {
         backend: String,
         sync: String,
         winver: String,
-        runtimeName: String,
+        runtimeName: String? = nil,
         metalHud: Bool,
         retina: Bool,
         avx: Bool,
@@ -954,7 +960,7 @@ final class OpenGameState: ObservableObject {
                 "--debug", debugLog ? "on" : "off",
                 "--virtual-desktop", virtualDesktop ? "on" : "off",
             ]
-            if !runtimeName.isEmpty {
+            if let runtimeName {
                 args += ["--runtime", runtimeName]
             }
             if let description {

@@ -159,6 +159,28 @@ def _pe_arch(path: Path) -> str | None:
         return None
 
 
+def install_shim_for_helper(helper: Path) -> bool:
+    """Idempotently install the ``--in-process-gpu`` shim for a single CEF helper executable."""
+    try:
+        st = helper.stat()
+    except OSError:
+        return False
+    real_backup = helper.with_name(f"{helper.stem}_real{helper.suffix}")
+    if st.st_size == SHIM_SIZE and real_backup.is_file():
+        return False
+    if st.st_size < MIN_REAL_HELPER_SIZE:
+        return False
+    arch = _pe_arch(helper)
+    if arch is None:
+        return False
+    try:
+        shutil.copy2(helper, real_backup)
+        helper.write_bytes(get_cef_shim_bytes(arch))
+        return True
+    except OSError:
+        return False
+
+
 def install_cef_shim_in_bottle(bottle_dir: Path) -> int:
     """Idempotently install the ``--in-process-gpu`` shim for 32-bit & 64-bit CEF helpers."""
     drive_c = bottle_dir / "drive_c"
@@ -176,22 +198,6 @@ def install_cef_shim_in_bottle(bottle_dir: Path) -> int:
 
     patched = 0
     for helper in _iter_candidate_helpers(drive_c):
-        try:
-            st = helper.stat()
-        except OSError:
-            continue
-        real_backup = helper.with_name(f"{helper.stem}_real{helper.suffix}")
-        if st.st_size == SHIM_SIZE and real_backup.is_file():
-            continue
-        if st.st_size < MIN_REAL_HELPER_SIZE:
-            continue
-        arch = _pe_arch(helper)
-        if arch is None:
-            continue
-        try:
-            shutil.copy2(helper, real_backup)
-            helper.write_bytes(get_cef_shim_bytes(arch))
+        if install_shim_for_helper(helper):
             patched += 1
-        except OSError:
-            continue
     return patched

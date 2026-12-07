@@ -289,8 +289,7 @@ struct InstallPackageView: View {
                             state.openUnlistedInstaller(bottle: nil)
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: "plus.Viewfinder")
-                                    .symbolFallback("folder.badge.plus")
+                                Image(systemName: "folder.badge.plus")
                                 Text("Pick .EXE / .MSI")
                                     .fontWeight(.semibold)
                             }
@@ -478,12 +477,6 @@ struct InstallPackageView: View {
             }
         }
         return true
-    }
-}
-
-private extension Image {
-    func symbolFallback(_ name: String) -> Image {
-        Image(systemName: name)
     }
 }
 
@@ -732,11 +725,15 @@ private struct PackageDetailView: View {
                         let target: String? = (selectedBottleChoice == "__default__") ? nil : selectedBottleChoice
                         Task { await state.installOrLaunchStore(store, intoBottle: target) }
                     } label: {
+                        let canLaunchExisting =
+                            store.category != "Dependency"
+                            && state.isStoreInstalled(store) != nil
+                            && selectedBottleChoice == "__default__"
                         Label(
-                            state.isStoreInstalled(store) != nil && selectedBottleChoice == "__default__"
+                            canLaunchExisting
                                 ? "Launch \(store.name)"
                                 : "Install \(store.name)",
-                            systemImage: state.isStoreInstalled(store) != nil && selectedBottleChoice == "__default__"
+                            systemImage: canLaunchExisting
                                 ? "play.fill"
                                 : "arrow.down.circle.fill"
                         )

@@ -41,7 +41,10 @@ def _resolve_launch_target(
             resolved_exe = win_to_posix_path(parsed.target_win_path, bdir)
             if resolved_exe and resolved_exe.is_file():
                 if not args and parsed.arguments:
-                    args = shlex.split(parsed.arguments, posix=False)
+                    try:
+                        args = shlex.split(parsed.arguments, posix=False)
+                    except ValueError:
+                        args = parsed.arguments.split()
                 if parsed.working_dir:
                     w_posix = win_to_posix_path(parsed.working_dir, bdir)
                     if w_posix and w_posix.is_dir():
@@ -59,7 +62,7 @@ def _resolve_launch_target(
         compat = _default_compat_args(target_path)
         if not args:
             args = compat
-        elif exe_name == "steam.exe":
+        elif exe_name in ("steam.exe", "epicgameslauncher.exe"):
             existing = {a.lower() for a in args}
             missing = [flag for flag in compat if flag.lower() not in existing]
             if missing:
@@ -202,7 +205,7 @@ def _spawn_steam_cef_shim_watcher(bottle_dir: Path, timeout_seconds: float = 180
         "import os, signal, subprocess, sys, time\n"
         "from pathlib import Path\n"
         "sys.path.insert(0, sys.argv[1])\n"
-        "from opengame.cef_shim import install_cef_shim_in_bottle\n"
+        "from opengame.cef_shim import SHIM_SIZE, install_cef_shim_in_bottle\n"
         "bdir = Path(sys.argv[2])\n"
         "deadline = time.monotonic() + float(sys.argv[3])\n"
         "while time.monotonic() < deadline:\n"
@@ -221,8 +224,13 @@ def _spawn_steam_cef_shim_watcher(bottle_dir: Path, timeout_seconds: float = 180
         "                        os.kill(int(pid_str), signal.SIGTERM)\n"
         "        except Exception:\n"
         "            pass\n"
-        "        win64 = bdir / 'drive_c/Program Files (x86)/Steam/bin/cef/cef.win64/steamwebhelper.exe'\n"
-        "        if win64.is_file() and win64.stat().st_size == 8704:\n"
+        "        if any(\n"
+        "            (bdir / rel).is_file() and (bdir / rel).stat().st_size == SHIM_SIZE\n"
+        "            for rel in (\n"
+        "                'drive_c/Program Files (x86)/Steam/bin/cef/cef.win64/steamwebhelper.exe',\n"
+        "                'drive_c/Program Files/Steam/bin/cef/cef.win64/steamwebhelper.exe',\n"
+        "            )\n"
+        "        ):\n"
         "            break\n"
     )
     watcher_env = dict(os.environ)
@@ -308,17 +316,6 @@ def run_in_bottle(
             "No Wine gaming runtime installed. Click 'Install Gaming Runtime' first."
         )
 
-    # EpicGamesLauncher + Epic Online Services require ADVAPI32.TreeSetNamedSecurityInfoW
-    # (implemented in opengame-wine-11.0) so game installs don't fail with II-E1007.
-    if "epicgameslauncher.exe" in target.lower() and runtime.name != OPENGAME_WINE11_NAME:
-        for cand in discover_runtimes(runtimes_dir=manager.runtimes_dir):
-            if cand.name == OPENGAME_WINE11_NAME:
-                runtime = cand
-                base_config.runtime_name = OPENGAME_WINE11_NAME
-                manager.save_config(base_config)
-                break
-
-    _ensure_launcher_ini_tweaks(bdir, target)
     from opengame.cef_shim import install_cef_shim_in_bottle
     from opengame.game_profiles import (
         apply_resolved_profile,
@@ -326,10 +323,27 @@ def run_in_bottle(
         resolve_game_profile,
     )
 
-    install_cef_shim_in_bottle(bdir)
     wine_target, final_args, cwd = _resolve_launch_target(
         bdir, target, extra_args=args, working_dir=working_dir
     )
+    is_epic = (
+        "epicgameslauncher.exe" in target.lower()
+        or "epicgameslauncher.exe" in wine_target.lower()
+    )
+
+    # EpicGamesLauncher + Epic Online Services require ADVAPI32.TreeSetNamedSecurityInfoW
+    # (implemented in opengame-wine-11.0) so game installs don't fail with II-E1007.
+    if is_epic and runtime.name != OPENGAME_WINE11_NAME:
+        for cand in discover_runtimes(runtimes_dir=manager.runtimes_dir):
+            if cand.name == OPENGAME_WINE11_NAME:
+                runtime = cand
+                base_config.runtime_name = OPENGAME_WINE11_NAME
+                manager.save_config(base_config)
+                break
+
+    if is_epic:
+        _ensure_launcher_ini_tweaks(bdir, wine_target)
+    install_cef_shim_in_bottle(bdir)
 
     exe_posix = _posix_exe_for_target(bdir, target, wine_target)
     if not wait:
@@ -367,7 +381,7 @@ def run_in_bottle(
 
     if not wait:
         manager.ensure_core_fonts_registered(config, runtime=runtime, env=env)
-        if "epicgameslauncher.exe" in target.lower():
+        if is_epic:
             _ensure_epic_online_services(bdir, runtime, env)
     if ntpath.basename(wine_target).lower() == "steam.exe" or ntpath.basename(target).lower() == "steam.exe":
         manager.ensure_steam_webhelper_compat(config, runtime=runtime, env=env)
@@ -381,8 +395,13 @@ def run_in_bottle(
             )
     manager.ensure_epic_launcher_compat(config, runtime=runtime, env=env)
     manager.ensure_rockstar_compat(config, runtime=runtime, env=env)
+    use_virtual_desktop = (
+        config.virtual_desktop
+        and not wait
+        and (profile is None or profile.is_store_or_system)
+    )
     wine_target, final_args = _wrap_virtual_desktop(
-        bottle_name, config.virtual_desktop and not wait, wine_target, final_args
+        bottle_name, use_virtual_desktop, wine_target, final_args
     )
     if not cwd.is_dir():
         cwd = bdir
@@ -437,11 +456,12 @@ def open_bottle_shell(manager: BottleManager, bottle_name: str) -> Path:
     env = build_wine_env(bdir, config, runtime, base_env={})
     shell_script = bdir / ".opengame_shell.command"
     exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items()))
+    banner_msg = f"OpenGame Bottle Shell: {bottle_name} ({runtime.name} / {config.graphics_backend.value})"
     shell_script.write_text(
         "#!/bin/zsh\n"
         f"{exports}\n"
         f"cd {shlex.quote(str(bdir / 'drive_c'))}\n"
-        f"echo 'OpenGame Bottle Shell: {bottle_name} ({runtime.name} / {config.graphics_backend.value})'\n"
+        f"echo {shlex.quote(banner_msg)}\n"
         "exec /bin/zsh -l\n",
         encoding="utf-8",
     )
@@ -553,6 +573,9 @@ def create_app_wrapper(
         "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1",
         "LSMinimumSystemVersion": "14.0",
+        "LSApplicationCategoryType": "public.app-category.games",
+        "GCSupportsGameMode": True,
+        "LSSupportsGameMode": True,
         "NSHighResolutionCapable": config.retina_mode,
     }
     if has_icns:
@@ -567,9 +590,25 @@ def create_app_wrapper(
         ensure_embedded_cef_shims,
         resolve_game_profile,
     )
+    from opengame.models import GraphicsBackend
+    from opengame.perf_tuner import auto_tune_bottle_games, bottle_has_dlss_game
+
+    wine_target, final_args, cwd = _resolve_launch_target(bdir, executable, extra_args=extra_args)
+    is_epic = (
+        "epicgameslauncher.exe" in executable.lower()
+        or "epicgameslauncher.exe" in wine_target.lower()
+    )
+    if is_epic and runtime.name != OPENGAME_WINE11_NAME:
+        for cand in discover_runtimes(runtimes_dir=manager.runtimes_dir):
+            if cand.name == OPENGAME_WINE11_NAME:
+                runtime = cand
+                config.runtime_name = OPENGAME_WINE11_NAME
+                manager.save_config(config)
+                break
+    if is_epic:
+        _ensure_launcher_ini_tweaks(bdir, wine_target)
 
     install_cef_shim_in_bottle(bdir)
-    wine_target, final_args, cwd = _resolve_launch_target(bdir, executable, extra_args=extra_args)
     target_posix = _posix_exe_for_target(bdir, executable, wine_target)
     profile = resolve_game_profile(bdir, target_posix or wine_target, config)
     effective_config = apply_resolved_profile(config, profile)
@@ -577,16 +616,31 @@ def create_app_wrapper(
     if target_posix is not None:
         ensure_embedded_cef_shims(target_posix)
 
+    auto_tune_bottle_games(bdir)
+    exe_low = ntpath.basename(wine_target).lower()
+    if (
+        exe_low in ("epicgameslauncher.exe", "steam.exe")
+        and effective_config.graphics_backend in (GraphicsBackend.D3DMETAL, GraphicsBackend.AUTO)
+        and not effective_config.enable_dlss
+        and bottle_has_dlss_game(bdir)
+    ):
+        effective_config.enable_dlss = True
+
     env = build_wine_env(bdir, effective_config, runtime, base_env={})
+    manager.ensure_core_fonts_registered(effective_config, runtime=runtime, env=env)
+    if is_epic:
+        _ensure_epic_online_services(bdir, runtime, env)
     if ntpath.basename(wine_target).lower() == "steam.exe" or ntpath.basename(executable).lower() == "steam.exe":
         manager.ensure_steam_webhelper_compat(effective_config, runtime=runtime, env=env)
         env.setdefault(
             "OPENGAME_CEF_FLAGS",
             "--in-process-gpu --disable-gpu --disable-gpu-compositing --disable-accelerated-video-decode --no-sandbox",
         )
+    manager.ensure_epic_launcher_compat(effective_config, runtime=runtime, env=env)
     manager.ensure_rockstar_compat(effective_config, runtime=runtime, env=env)
+    use_virtual_desktop = effective_config.virtual_desktop and profile.is_store_or_system
     wine_target, final_args = _wrap_virtual_desktop(
-        bottle_name, effective_config.virtual_desktop, wine_target, final_args
+        bottle_name, use_virtual_desktop, wine_target, final_args
     )
 
     export_lines = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items()))

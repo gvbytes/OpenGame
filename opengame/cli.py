@@ -456,15 +456,14 @@ def main(argv: list[str] | None = None) -> int:
                 detect_apple_silicon,
             )
 
+            cfg = manager.load_config(args.name)
             bdir = manager.bottle_path(args.name)
             spec = detect_apple_silicon()
             tuned = auto_tune_bottle_games(bdir, spec=spec, force=args.force)
             has_dlss = bottle_has_dlss_game(bdir)
-            if has_dlss:
-                cfg = manager.load_config(args.name)
-                if not cfg.enable_dlss:
-                    cfg.enable_dlss = True
-                    manager.save_config(cfg)
+            if has_dlss and not cfg.enable_dlss:
+                cfg.enable_dlss = True
+                manager.save_config(cfg)
             print(
                 json.dumps(
                     {

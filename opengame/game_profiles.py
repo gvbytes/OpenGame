@@ -585,15 +585,28 @@ def ensure_embedded_cef_shims(exe_path: Path) -> list[str]:
         return []
     parent = exe_path.parent
     candidates: list[Path] = []
+    seen: set[Path] = set()
     try:
-        for d1 in [parent, *[p for p in parent.iterdir() if p.is_dir()]]:
-            for entry in d1.iterdir():
-                if entry.is_file() and entry.name.lower() in EMBEDDED_CEF_HELPER_NAMES:
+        for entry in parent.iterdir():
+            if entry.is_file() and entry.name.lower() in EMBEDDED_CEF_HELPER_NAMES:
+                resolved = entry.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
                     candidates.append(entry)
-                elif d1 == parent and entry.is_dir():
-                    for sub in entry.iterdir():
-                        if sub.is_file() and sub.name.lower() in EMBEDDED_CEF_HELPER_NAMES:
+            elif entry.is_dir() and not entry.is_symlink():
+                for sub in entry.iterdir():
+                    if sub.is_file() and sub.name.lower() in EMBEDDED_CEF_HELPER_NAMES:
+                        resolved = sub.resolve()
+                        if resolved not in seen:
+                            seen.add(resolved)
                             candidates.append(sub)
+                    elif sub.is_dir() and not sub.is_symlink():
+                        for sub2 in sub.iterdir():
+                            if sub2.is_file() and sub2.name.lower() in EMBEDDED_CEF_HELPER_NAMES:
+                                resolved = sub2.resolve()
+                                if resolved not in seen:
+                                    seen.add(resolved)
+                                    candidates.append(sub2)
     except OSError:
         return []
 

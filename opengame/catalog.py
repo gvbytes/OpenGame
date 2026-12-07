@@ -338,18 +338,7 @@ def install_store_into_bottle(
         manager.apply_bottle_registry(cfg)
 
     cache = (cache_dir or default_cache_dir()).expanduser()
-    # Install VC++ 2022 once per bottle if not yet marked
     vc_marker = bdir / ".vcrun2022_installed"
-    if entry.install_vcrun and not vc_marker.is_file():
-        install_vcrun2022(
-            manager,
-            target_bottle,
-            cache_dir=cache,
-            pct_start=35.0,
-            pct_end=60.0,
-        )
-        vc_marker.write_text("ok\n", encoding="utf-8")
-
     if entry.id == "vcrun2022":
         install_vcrun2022(
             manager,
@@ -365,6 +354,17 @@ def install_store_into_bottle(
             "bottle": target_bottle,
             "status": "vcrun_installed",
         }
+
+    # Install VC++ 2022 once per bottle if not yet marked
+    if entry.install_vcrun and not vc_marker.is_file():
+        install_vcrun2022(
+            manager,
+            target_bottle,
+            cache_dir=cache,
+            pct_start=35.0,
+            pct_end=60.0,
+        )
+        vc_marker.write_text("ok\n", encoding="utf-8")
 
     # Check if launcher is already installed in this bottle!
     for rel in entry.executable_hints:

@@ -15,7 +15,7 @@ from opengame.catalog import install_vcrun2022
 from opengame.models import GraphicsBackend, SyncMode, WindowsVersion
 from opengame.progress import emit_progress
 from opengame.runtime import (
-    OPENGAME_CX24_NAME,
+    OPENGAME_WINE11_NAME,
     build_wine_env,
     default_app_support_dir,
     install_opengame_runtime,
@@ -203,8 +203,8 @@ def _ensure_epic_bottle(manager: BottleManager, bottle_name: str = DEFAULT_EPIC_
             windows_version=WindowsVersion.WIN10,
             graphics_backend=GraphicsBackend.D3DMETAL,
             sync_mode=SyncMode.MSYNC,
-            runtime_name=OPENGAME_CX24_NAME,
-            description="Epic Games bottle (OpenGame Wine + D3DMetal + MSync)",
+            runtime_name=OPENGAME_WINE11_NAME,
+            description="Epic Games bottle (OpenGame Wine 11.0 + D3DMetal + MSync)",
             initialize_wine=True,
         )
     vc_marker = bdir / ".vcrun2022_installed"
@@ -232,6 +232,7 @@ def epic_install_game(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=_sanitized_env(),
     )
     assert proc.stdout is not None
     pct_re = re.compile(r"Progress:\s*([0-9]+(?:\.[0-9]+)?)%")
@@ -301,10 +302,14 @@ def epic_launch_game(
         epic_app_name=app_name,
     )
     cfg = apply_resolved_profile(base_cfg, profile)
+    from opengame.perf_tuner import auto_tune_bottle_games
+
+    auto_tune_bottle_games(bdir)
     if exe_posix is not None:
         ensure_embedded_cef_shims(exe_posix)
 
     env = build_wine_env(bdir, cfg, runtime)
+    manager.ensure_core_fonts_registered(cfg, runtime=runtime, env=env)
     logs_dir = bdir / "Logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / f"epic_{app_name}.log"

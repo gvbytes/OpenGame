@@ -256,8 +256,12 @@ def _needs_auto_scalability_clamp(text: str, spec: AppleSiliconSpec) -> bool:
     """Return True if a UE GameUserSettings.ini looks over-allocated for this Mac tier."""
     if spec.tier == "max":
         return "bEnableRaytracingShadows=True" in text or "bEnableRaytracingReflections=True" in text
-    # Detect auto-benchmarked Ultra (3) settings on entry/pro Macs
-    if re.search(r"sg\.(VolumetricsQuality|ShadowQuality|FoliageQuality|PopulationQuality)=3\b", text):
+    # Detect auto-benchmarked Ultra (3) or UE5 Cinematic (4) settings on entry/pro Macs
+    if re.search(
+        r"sg\.(VolumetricsQuality|ShadowQuality|FoliageQuality|PopulationQuality)=[34]\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
         return True
     if "bEnableRaytracingShadows=True" in text or "bEnableRaytracingReflections=True" in text:
         return True

@@ -94,12 +94,17 @@ class OpenGameCoreTests(unittest.TestCase):
         self.assertEqual(env["WINEMSYNC"], "1")
         self.assertEqual(env["MTL_HUD_ENABLED"], "1")
         self.assertEqual(env["DOTNET_EnableWriteXorExecute"], "0")
+        self.assertEqual(env["EOS_OVERLAY_ENABLE_D3D12_WIN64"], "0")
+        self.assertEqual(env["EOS_OVERLAY_ENABLE_D3D11_WIN64"], "0")
+        self.assertEqual(env["EOS_OVERLAY_ENABLE_VULKAN_WIN64"], "0")
+        self.assertIn("gameoverlayrenderer64=d", env["WINEDLLOVERRIDES"])
 
         cfg.graphics_backend = GraphicsBackend.D3DMETAL
         cfg.advertise_avx = False
         env2 = build_wine_env(bdir, cfg, rt, base_env={"ROSETTA_ADVERTISE_AVX": "1"})
         self.assertEqual(env2["WINEDLLPATH"], str(rt.root / "lib" / "wine"))
         self.assertEqual(env2["WINEDLLPATH_D3DMETAL"], str(rt.d3dmetal_wine_dir))
+        self.assertEqual(env2["D3DM_SUPPORT_DXR"], "0")
         self.assertIn("CX_APPLEGPTK_LIBD3DSHARED_PATH", env2)
         self.assertNotIn("ROSETTA_ADVERTISE_AVX", env2)
 
@@ -815,6 +820,174 @@ class OpenGameCoreTests(unittest.TestCase):
         self.assertIn("sg.ShadowQuality=2", gus.read_text(encoding="utf-8"))
         self.assertEqual(len(auto_tune_bottle_games(bdir, spec=m5_entry, force=True)), 1)
         self.assertIn("sg.ShadowQuality=1", gus.read_text(encoding="utf-8"))
+
+        # UE5 Cinematic (=4) preset must also trigger auto-clamp
+        from opengame.perf_tuner import _needs_auto_scalability_clamp
+
+        self.assertTrue(_needs_auto_scalability_clamp("[ScalabilityGroups]\nsg.ShadowQuality=4\n", m5_entry))
+
+    def test_embedded_cef_shim_does_not_crash_and_shims_helper(self) -> None:
+        from opengame.cef_shim import SHIM_SIZE
+        from opengame.game_profiles import ensure_embedded_cef_shims
+
+        game_dir = self.tmp / "Genshin"
+        sub = game_dir / "Plugins" / "Web"
+        sub.mkdir(parents=True)
+        game_exe = game_dir / "GenshinImpact.exe"
+        game_exe.write_bytes(b"MZ" + b"\x00" * 64)
+
+        pe64_stub = bytearray(90_000)
+        pe64_stub[0:2] = b"MZ"
+        pe64_stub[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        pe64_stub[0x80:0x86] = b"PE\x00\x00\x64\x86"
+        helper = sub / "ZFGameBrowser.exe"
+        helper.write_bytes(pe64_stub)
+
+        shimmed = ensure_embedded_cef_shims(game_exe)
+        self.assertEqual(shimmed, [str(helper)])
+        self.assertEqual(helper.stat().st_size, SHIM_SIZE)
+        self.assertTrue((sub / "ZFGameBrowser_real.exe").is_file())
+        # Idempotent on repeat run
+        self.assertEqual(ensure_embedded_cef_shims(game_exe), [])
+
+    def test_restore_bottle_archive_blocks_zip_slip_and_symlink_escape(self) -> None:
+        import zipfile
+
+        evil_zip = self.tmp / "evil.ogbottle.zip"
+        outside_target = self.tmp / "escaped_marker.txt"
+        sibling_dir = self.bottles_root / "SafeBottleEvil"
+
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("opengame.json", json.dumps(BottleConfig(name="SafeBottle").to_dict()))
+            zf.writestr("drive_c/ok.txt", "safe")
+            # Direct path traversal & sibling-prefix traversal
+            zf.writestr("../SafeBottleEvil/pwn.txt", "sibling_escape")
+            zf.writestr("../../escaped_marker.txt", "dotdot_escape")
+            # Symlink pointing outside bottle + file written through symlink
+            sym = zipfile.ZipInfo("escape_dir")
+            sym.create_system = 3
+            sym.external_attr = (0o120777 << 16)
+            zf.writestr(sym, str(self.tmp))
+            zf.writestr("escape_dir/escaped_marker.txt", "symlink_escape")
+            # Legitimate Wine dosdevices symlink must still be preserved
+            dos_c = zipfile.ZipInfo("dosdevices/c:")
+            dos_c.create_system = 3
+            dos_c.external_attr = (0o120777 << 16)
+            zf.writestr(dos_c, "../drive_c")
+
+        cfg = self.manager.restore_bottle_archive(evil_zip, target_name="SafeBottle")
+        self.assertEqual(cfg.name, "SafeBottle")
+        bdir = self.bottles_root / "SafeBottle"
+        self.assertEqual((bdir / "drive_c" / "ok.txt").read_text(encoding="utf-8"), "safe")
+        self.assertTrue((bdir / "dosdevices" / "c:").is_symlink())
+        self.assertFalse(outside_target.exists())
+        self.assertFalse(sibling_dir.exists())
+        self.assertFalse((bdir / "escape_dir").is_symlink())
+
+    def test_shell_quoting_case_rename_runtime_kill_order_and_vcrun_single_install(self) -> None:
+        import subprocess
+        from unittest import mock
+        from opengame import __version__
+        from opengame.catalog import install_store_into_bottle
+        from opengame.launcher import open_bottle_shell
+
+        self.assertEqual(__version__, "1.0.1")
+
+        # Bottle name with apostrophe must produce valid zsh syntax in open_bottle_shell
+        self.manager.create_bottle("Baldur's Gate 3", initialize_wine=False)
+        with mock.patch("opengame.launcher.subprocess.Popen"):
+            script = open_bottle_shell(self.manager, "Baldur's Gate 3")
+        res = subprocess.run(["/bin/zsh", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        # Case-only rename on APFS must succeed
+        self.manager.create_bottle("steamcase", initialize_wine=False)
+        renamed = self.manager.rename_bottle("steamcase", "SteamCase")
+        self.assertEqual(renamed.name, "SteamCase")
+        self.assertEqual(self.manager.load_config("SteamCase").name, "SteamCase")
+
+        # update_bottle runtime switch must call kill_bottle while old runtime_name is still on disk
+        self.manager.create_bottle("RtSwitch", runtime_name="old-rt", initialize_wine=False)
+        seen_rt_during_kill: list[str | None] = []
+
+        def spy_kill(name: str) -> None:
+            seen_rt_during_kill.append(self.manager.load_config(name).runtime_name)
+
+        with mock.patch.object(self.manager, "kill_bottle", side_effect=spy_kill):
+            updated = self.manager.update_bottle("RtSwitch", runtime_name="opengame-wine-11.0")
+        self.assertEqual(seen_rt_during_kill, ["old-rt"])
+        self.assertEqual(updated.runtime_name, "opengame-wine-11.0")
+
+        # Installing vcrun2022 from catalog must run install_vcrun2022 exactly once (not twice)
+        self.manager.create_bottle("VcOnce", initialize_wine=False)
+        with (
+            mock.patch("opengame.catalog.install_vcrun2022") as mock_vc,
+            mock.patch.object(self.manager, "apply_bottle_registry"),
+        ):
+            out = install_store_into_bottle(self.manager, "vcrun2022", bottle_name="VcOnce")
+        self.assertEqual(out["status"], "vcrun_installed")
+        self.assertEqual(mock_vc.call_count, 1)
+
+        # CLI tune on nonexistent bottle must fail with exit code 1
+        rc = main(
+            [
+                "--bottles-dir",
+                str(self.bottles_root),
+                "--runtimes-dir",
+                str(self.tmp / "Runtimes"),
+                "tune",
+                "DoesNotExistBottle",
+            ]
+        )
+        self.assertEqual(rc, 1)
+
+    def test_malformed_lnk_args_epic_lnk_and_icon_negative_cache(self) -> None:
+        from opengame.shortcuts import ensure_exe_icon_png
+
+        self.manager.create_bottle("LnkTest", initialize_wine=False)
+        bdir = self.bottles_root / "LnkTest"
+        game_dir = bdir / "drive_c" / "Games" / "QuoteGame"
+        game_dir.mkdir(parents=True)
+        game_exe = game_dir / "QuoteGame.exe"
+        game_exe.write_bytes(b"MZ" + b"\x00" * 300)
+
+        # Malformed unbalanced quote in .lnk arguments must not crash discover_bottle_apps or _resolve_launch_target
+        hdr = bytearray(0x4C)
+        struct.pack_into("<II", hdr, 0, 0x4C, 0x00021401)
+        struct.pack_into("<I", hdr, 0x14, 0x08 | 0x20 | 0x80)
+        rel = r"C:\Games\QuoteGame\QuoteGame.exe".encode("utf-16-le")
+        bad_arg = '-title "Unclosed Quote'.encode("utf-16-le")
+        desk = bdir / "drive_c" / "users" / "Public" / "Desktop"
+        desk.mkdir(parents=True)
+        lnk = desk / "QuoteGame.lnk"
+        lnk.write_bytes(
+            bytes(hdr)
+            + struct.pack("<H", len(rel) // 2)
+            + rel
+            + struct.pack("<H", len(bad_arg) // 2)
+            + bad_arg
+        )
+
+        apps = discover_bottle_apps(self.manager, "LnkTest")
+        self.assertEqual(len(apps), 1)
+        self.assertTrue(apps[0].args)
+
+        _, resolved_args, _ = _resolve_launch_target(bdir, str(lnk))
+        self.assertTrue(resolved_args)
+
+        # Negative icon cache marker created for iconless PE
+        icons_dir = bdir / ".opengame_icons"
+        self.assertIsNone(ensure_exe_icon_png(game_exe, icons_dir))
+        self.assertTrue(any(p.suffix == ".noicon" for p in icons_dir.iterdir()))
+
+        # Epic compat args are merged when caller supplies extra args
+        _, epic_args, _ = _resolve_launch_target(
+            bdir,
+            r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+            extra_args=["-epicportal"],
+        )
+        self.assertIn("-SkipBuildPatchPrereq", epic_args)
+        self.assertIn("-epicportal", epic_args)
 
 
 if __name__ == "__main__":

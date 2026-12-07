@@ -437,7 +437,7 @@ private struct BottleInspectorSidebar: View {
         winver = bottle.windows_version
         backend = bottle.graphics_backend
         syncMode = bottle.sync_mode
-        runtimeName = bottle.runtime_name ?? (state.runtimes.first?.name ?? "")
+        runtimeName = bottle.runtime_name ?? ""
         retinaMode = bottle.retina_mode
         enableDLSS = bottle.enable_dlss
         advertiseAVX = bottle.advertise_avx
@@ -452,7 +452,7 @@ private struct BottleInspectorSidebar: View {
 
     private func pushUpdate() {
         guard !isSyncingFromBottle else { return }
-        let expectedRT = bottle.runtime_name ?? (state.runtimes.first?.name ?? "")
+        let expectedRT = bottle.runtime_name ?? ""
         if winver == bottle.windows_version,
            backend == bottle.graphics_backend,
            syncMode == bottle.sync_mode,
@@ -470,7 +470,7 @@ private struct BottleInspectorSidebar: View {
         let curBackend = backend
         let curSync = syncMode
         let curWin = winver
-        let curRT = runtimeName
+        let curRT: String? = (runtimeName != expectedRT) ? runtimeName : nil
         let curRetina = retinaMode
         let curDLSS = enableDLSS
         let curAVX = advertiseAVX
@@ -527,6 +527,8 @@ private struct BottleInspectorSidebar: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Picker("", selection: $runtimeName) {
+                                Text("Auto (\(state.runtimes.first?.name.replacingOccurrences(of: "opengame-", with: "") ?? "Default"))")
+                                    .tag("")
                                 ForEach(state.runtimes) { rt in
                                     Text(rt.name.replacingOccurrences(of: "opengame-", with: "")).tag(rt.name)
                                 }

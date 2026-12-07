@@ -229,7 +229,7 @@ class BottleManager:
         reg_file = bdir / ".opengame_setup.reg"
         reg_file.write_text("\r\n".join(lines), encoding="utf-8")
         subprocess.run(
-            [str(runtime.wine_bin), "regedit", f"Z:{str(reg_file).replace('/', chr(92))}"],
+            [str(runtime.wine_bin), "regedit", f"Z:{str(reg_file.resolve()).replace('/', chr(92))}"],
             env=env,
             cwd=str(bdir),
             check=False,
@@ -607,9 +607,11 @@ class BottleManager:
         restart_server = False
         update_reg = False
 
-        if runtime_name is not None and runtime_name != cfg.runtime_name:
-            cfg.runtime_name = runtime_name or None
-            restart_server = True
+        if runtime_name is not None:
+            normalized_rt = runtime_name or None
+            if normalized_rt != cfg.runtime_name:
+                cfg.runtime_name = normalized_rt
+                restart_server = True
 
         if graphics_backend and graphics_backend != cfg.graphics_backend:
             cfg.graphics_backend = graphics_backend
@@ -637,9 +639,9 @@ class BottleManager:
         if description is not None:
             cfg.description = description
 
-        self.save_config(cfg)
         if restart_server:
             self.kill_bottle(name)
+        self.save_config(cfg)
         if update_reg:
             self.apply_bottle_registry(cfg)
         return cfg
@@ -748,7 +750,8 @@ class BottleManager:
         dst_dir = self.bottle_path(cleaned)
         if not (src_dir / CONFIG_FILENAME).is_file():
             raise BottleError(f"Bottle '{old_name}' does not exist")
-        if dst_dir.exists() and dst_dir != src_dir:
+        is_same_entry = dst_dir.exists() and os.path.samefile(src_dir, dst_dir)
+        if dst_dir.exists() and not is_same_entry:
             raise BottleError(f"Bottle '{cleaned}' already exists")
         self.kill_bottle(old_name)
         cfg = self.load_config(old_name)
@@ -796,25 +799,84 @@ class BottleManager:
             raise BottleError(f"Bottle '{inferred}' already exists")
         emit_progress(20.0, f"Restoring bottle '{inferred}' from archive...")
         dst_dir.mkdir(parents=True, exist_ok=True)
+        dst_root = dst_dir.resolve()
         try:
             with zipfile.ZipFile(src, "r") as zf:
                 members = zf.infolist()
                 total = max(len(members), 1)
+                symlinks_to_create: list[tuple[Path, tuple[str, ...], str]] = []
+
+                def _safe_rel_parts(filename: str) -> tuple[str, ...] | None:
+                    norm = filename.replace("\\", "/")
+                    if not norm or norm.startswith("/"):
+                        return None
+                    parts = [p for p in norm.split("/") if p not in ("", ".")]
+                    if not parts or any(p == ".." for p in parts):
+                        return None
+                    if len(parts[0]) >= 2 and parts[0][1] == ":":
+                        return None
+                    return tuple(parts)
+
+                def _has_symlink_ancestor(path: Path) -> bool:
+                    cur = dst_root
+                    for part in path.relative_to(dst_root).parts[:-1]:
+                        cur = cur / part
+                        if cur.is_symlink():
+                            return True
+                    return False
+
                 for idx, member in enumerate(members, start=1):
-                    target = (dst_dir / member.filename).resolve()
-                    if not str(target).startswith(str(dst_dir.resolve())):
+                    rel_parts = _safe_rel_parts(member.filename)
+                    if rel_parts is None:
+                        continue
+                    target = dst_root.joinpath(*rel_parts)
+                    if not target.is_relative_to(dst_root):
                         continue
                     mode = member.external_attr >> 16
                     if (mode & 0o170000) == 0o120000:
-                        target.parent.mkdir(parents=True, exist_ok=True)
                         link_target = zf.read(member).decode("utf-8", errors="replace")
-                        if target.exists() or target.is_symlink():
-                            target.unlink()
-                        target.symlink_to(link_target)
+                        symlinks_to_create.append((target, rel_parts, link_target))
+                    elif member.is_dir():
+                        if not _has_symlink_ancestor(target) and not target.is_symlink():
+                            target.mkdir(parents=True, exist_ok=True)
                     else:
-                        zf.extract(member, dst_dir)
+                        if _has_symlink_ancestor(target):
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if not target.parent.resolve().is_relative_to(dst_root):
+                            continue
+                        if target.is_symlink():
+                            target.unlink()
+                        with zf.open(member, "r") as src_fh, target.open("wb") as dst_fh:
+                            shutil.copyfileobj(src_fh, dst_fh)
+                        perm = mode & 0o777
+                        if perm:
+                            try:
+                                os.chmod(target, perm)
+                            except OSError:
+                                pass
                     if idx % 200 == 0 or idx == total:
                         emit_progress(20.0 + 75.0 * (idx / total), f"Restoring '{inferred}'...")
+
+                for target, rel_parts, link_target in symlinks_to_create:
+                    if _has_symlink_ancestor(target):
+                        continue
+                    # Allow standard Wine dosdevices drive links (c:, y:, z:) or symlinks resolving inside dst_root
+                    is_wine_dosdevice = len(rel_parts) == 2 and rel_parts[0] == "dosdevices"
+                    if not is_wine_dosdevice:
+                        link_path = Path(link_target)
+                        if link_path.is_absolute():
+                            continue
+                        resolved_dest = (target.parent / link_path).resolve()
+                        if not resolved_dest.is_relative_to(dst_root):
+                            continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if target.exists() or target.is_symlink():
+                        if target.is_dir() and not target.is_symlink():
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink()
+                    target.symlink_to(link_target)
             if (dst_dir / CONFIG_FILENAME).is_file():
                 cfg = self.load_config(inferred)
                 cfg.name = inferred

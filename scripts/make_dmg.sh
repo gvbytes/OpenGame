@@ -7,7 +7,7 @@ APP_DIR="$BUILD_DIR/OpenGame.app"
 DMG_STAGING="$BUILD_DIR/dmg_staging"
 DMG_OUT="$BUILD_DIR/OpenGame-macOS-arm64.dmg"
 
-bash "$ROOT_DIR/scripts/build_app.sh"
+zsh "$ROOT_DIR/scripts/build_app.sh"
 
 rm -rf "$DMG_STAGING" "$DMG_OUT"
 mkdir -p "$DMG_STAGING"

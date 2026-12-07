@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shlex
 import struct
 import subprocess
@@ -134,84 +135,112 @@ def _rva_to_offset(sections: list[tuple[int, int, int, int]], rva: int) -> int |
 
 
 def extract_pe_best_icon_bytes(exe_path: Path) -> tuple[bytes, str] | None:
-    """Extract the highest-resolution RT_ICON from a Windows PE32/PE32+ executable."""
+    """Extract the highest-resolution RT_ICON from a Windows PE32/PE32+ executable using seek-based I/O."""
     try:
-        pe = exe_path.read_bytes()
+        file_size = exe_path.stat().st_size
+        if file_size < 0x100:
+            return None
+        with exe_path.open("rb") as fh:
+            dos = fh.read(0x40)
+            if len(dos) < 0x40 or dos[:2] != b"MZ":
+                return None
+            pe_off = struct.unpack_from("<I", dos, 0x3C)[0]
+            if pe_off + 24 > file_size:
+                return None
+            fh.seek(pe_off)
+            coff = fh.read(24)
+            if len(coff) < 24 or coff[:4] != b"PE\x00\x00":
+                return None
+
+            num_sections = struct.unpack_from("<H", coff, 6)[0]
+            opt_hdr_size = struct.unpack_from("<H", coff, 20)[0]
+            opt_off = pe_off + 24
+            if opt_off + opt_hdr_size > file_size or opt_hdr_size < 2:
+                return None
+
+            opt = fh.read(opt_hdr_size)
+            if len(opt) < opt_hdr_size:
+                return None
+            magic = struct.unpack_from("<H", opt, 0)[0]
+            dd_rel = 112 if magic == 0x20B else 96
+            if dd_rel + 24 > opt_hdr_size:
+                return None
+            rsrc_rva, rsrc_size = struct.unpack_from("<II", opt, dd_rel + 16)
+            if rsrc_rva == 0 or rsrc_size == 0:
+                return None
+
+            capped_sections = min(num_sections, 96)
+            sec_raw = fh.read(capped_sections * 40)
+            sections: list[tuple[int, int, int, int]] = []
+            for i in range(capped_sections):
+                s = i * 40
+                if s + 40 > len(sec_raw):
+                    break
+                virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", sec_raw, s + 8)
+                sections.append((virt_addr, virt_size, raw_ptr, raw_size))
+
+            rsrc_base = _rva_to_offset(sections, rsrc_rva)
+            if rsrc_base is None or rsrc_base >= file_size:
+                return None
+
+            def iter_dir(dir_off: int) -> list[tuple[int | None, int]]:
+                if dir_off < 0 or dir_off + 16 > file_size:
+                    return []
+                fh.seek(dir_off)
+                hdr = fh.read(16)
+                if len(hdr) < 16:
+                    return []
+                named_cnt, id_cnt = struct.unpack_from("<HH", hdr, 12)
+                total_cnt = min(named_cnt + id_cnt, 512)
+                raw_entries = fh.read(total_cnt * 8)
+                entries: list[tuple[int | None, int]] = []
+                for pos in range(0, len(raw_entries) - 7, 8):
+                    name_or_id, offset_to_data = struct.unpack_from("<II", raw_entries, pos)
+                    ident = None if (name_or_id & 0x80000000) else name_or_id
+                    entries.append((ident, offset_to_data))
+                return entries
+
+            # Collect RT_ICON (type == 3) locations without reading payloads until we find the largest
+            best_loc: tuple[int, int] | None = None
+            for res_type, lvl2_rel in iter_dir(rsrc_base):
+                if res_type != 3 or not (lvl2_rel & 0x80000000):
+                    continue
+                lvl2_off = rsrc_base + (lvl2_rel & 0x7FFFFFFF)
+                for icon_id, lvl3_rel in iter_dir(lvl2_off):
+                    if icon_id is None or not (lvl3_rel & 0x80000000):
+                        continue
+                    lvl3_off = rsrc_base + (lvl3_rel & 0x7FFFFFFF)
+                    for _, data_rel in iter_dir(lvl3_off):
+                        if data_rel & 0x80000000:
+                            continue
+                        entry_off = rsrc_base + data_rel
+                        if 0 <= entry_off and entry_off + 16 <= file_size:
+                            fh.seek(entry_off)
+                            entry_raw = fh.read(16)
+                            if len(entry_raw) == 16:
+                                data_rva, data_sz = struct.unpack_from("<II", entry_raw, 0)
+                                file_off = _rva_to_offset(sections, data_rva)
+                                # Cap single icon resource to 16 MB to protect against corrupt headers
+                                if (
+                                    file_off is not None
+                                    and 0 <= file_off
+                                    and 0 < data_sz <= 16 * 1024 * 1024
+                                    and file_off + data_sz <= file_size
+                                ):
+                                    if best_loc is None or data_sz > best_loc[1]:
+                                        best_loc = (file_off, data_sz)
+                        break
+
+            if best_loc is None:
+                return None
+
+            fh.seek(best_loc[0])
+            best_blob = fh.read(best_loc[1])
+            if len(best_blob) != best_loc[1]:
+                return None
     except OSError:
         return None
-    if len(pe) < 0x100 or pe[:2] != b"MZ":
-        return None
-    pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
-    if pe_off + 24 > len(pe) or pe[pe_off : pe_off + 4] != b"PE\x00\x00":
-        return None
 
-    num_sections = struct.unpack_from("<H", pe, pe_off + 6)[0]
-    opt_hdr_size = struct.unpack_from("<H", pe, pe_off + 20)[0]
-    opt_off = pe_off + 24
-    if opt_off + opt_hdr_size > len(pe):
-        return None
-
-    magic = struct.unpack_from("<H", pe, opt_off)[0]
-    dd_off = opt_off + (112 if magic == 0x20B else 96)
-    if dd_off + 24 > opt_off + opt_hdr_size:
-        return None
-    rsrc_rva, rsrc_size = struct.unpack_from("<II", pe, dd_off + 16)
-    if rsrc_rva == 0 or rsrc_size == 0:
-        return None
-
-    sec_off = opt_off + opt_hdr_size
-    sections: list[tuple[int, int, int, int]] = []
-    for i in range(num_sections):
-        s = sec_off + i * 40
-        if s + 40 > len(pe):
-            break
-        virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", pe, s + 8)
-        sections.append((virt_addr, virt_size, raw_ptr, raw_size))
-
-    rsrc_base = _rva_to_offset(sections, rsrc_rva)
-    if rsrc_base is None:
-        return None
-
-    def iter_dir(dir_off: int) -> list[tuple[int | None, int]]:
-        if dir_off + 16 > len(pe):
-            return []
-        named_cnt, id_cnt = struct.unpack_from("<HH", pe, dir_off + 12)
-        entries: list[tuple[int | None, int]] = []
-        pos = dir_off + 16
-        for _ in range(named_cnt + id_cnt):
-            if pos + 8 > len(pe):
-                break
-            name_or_id, offset_to_data = struct.unpack_from("<II", pe, pos)
-            pos += 8
-            ident = None if (name_or_id & 0x80000000) else name_or_id
-            entries.append((ident, offset_to_data))
-        return entries
-
-    # Collect RT_ICON (type == 3) blobs by integer ID
-    icons_by_id: dict[int, bytes] = {}
-    for res_type, lvl2_rel in iter_dir(rsrc_base):
-        if res_type != 3 or not (lvl2_rel & 0x80000000):
-            continue
-        lvl2_off = rsrc_base + (lvl2_rel & 0x7FFFFFFF)
-        for icon_id, lvl3_rel in iter_dir(lvl2_off):
-            if icon_id is None or not (lvl3_rel & 0x80000000):
-                continue
-            lvl3_off = rsrc_base + (lvl3_rel & 0x7FFFFFFF)
-            for _, data_rel in iter_dir(lvl3_off):
-                if data_rel & 0x80000000:
-                    continue
-                entry_off = rsrc_base + data_rel
-                if entry_off + 16 <= len(pe):
-                    data_rva, data_sz = struct.unpack_from("<II", pe, entry_off)
-                    file_off = _rva_to_offset(sections, data_rva)
-                    if file_off is not None and file_off + data_sz <= len(pe):
-                        icons_by_id[icon_id] = pe[file_off : file_off + data_sz]
-                break
-
-    if not icons_by_id:
-        return None
-
-    best_blob = max(icons_by_id.values(), key=len)
     if best_blob.startswith(b"\x89PNG\r\n\x1a\n"):
         return best_blob, "png"
 
@@ -219,8 +248,9 @@ def extract_pe_best_icon_bytes(exe_path: Path) -> tuple[bytes, str] | None:
     if len(best_blob) >= 40:
         hdr_size, width, height2, planes, bpp = struct.unpack_from("<IiiHH", best_blob, 0)
         if hdr_size == 40:
-            w_byte = 0 if width >= 256 else max(1, width)
-            real_h = height2 // 2
+            abs_w = abs(width)
+            w_byte = 0 if abs_w >= 256 else max(1, abs_w)
+            real_h = abs(height2) // 2
             h_byte = 0 if real_h >= 256 else max(1, real_h)
             ico_hdr = struct.pack("<HHH", 0, 1, 1)
             ico_dir = struct.pack(
@@ -240,12 +270,25 @@ def ensure_exe_icon_png(exe_path: Path, icons_cache_dir: Path) -> Path | None:
     if out_png.is_file():
         return out_png
 
+    noicon_marker = icons_cache_dir / f"{digest}.noicon"
+    try:
+        exe_mtime_ns = exe_path.stat().st_mtime_ns
+        if noicon_marker.is_file() and noicon_marker.read_text(encoding="utf-8").strip() == str(exe_mtime_ns):
+            return None
+    except OSError:
+        exe_mtime_ns = 0
+
     extracted = extract_pe_best_icon_bytes(exe_path)
     if extracted is None:
+        try:
+            noicon_marker.write_text(f"{exe_mtime_ns}\n", encoding="utf-8")
+        except OSError:
+            pass
         return None
     blob, fmt = extracted
     if fmt == "png":
         out_png.write_bytes(blob)
+        noicon_marker.unlink(missing_ok=True)
         return out_png
 
     tmp_ico = icons_cache_dir / f"{digest}.ico"
@@ -257,7 +300,10 @@ def ensure_exe_icon_png(exe_path: Path, icons_cache_dir: Path) -> Path | None:
         stderr=subprocess.DEVNULL,
     )
     tmp_ico.unlink(missing_ok=True)
-    return out_png if out_png.is_file() else None
+    if out_png.is_file():
+        noicon_marker.unlink(missing_ok=True)
+        return out_png
+    return None
 
 
 def _default_compat_args(exe_path: Path) -> list[str]:
@@ -355,6 +401,9 @@ def discover_bottle_apps(manager: BottleManager, bottle_name: str) -> list[Disco
     if not drive_c.is_dir():
         return []
 
+    from opengame.game_profiles import resolve_game_profile
+
+    cfg = manager.load_config(bottle_name)
     icons_dir = bdir / ".opengame_icons"
     apps: list[DiscoveredApp] = []
     seen_exes: set[str] = set()
@@ -374,9 +423,6 @@ def discover_bottle_apps(manager: BottleManager, bottle_name: str) -> list[Disco
         seen_exes.add(key)
         final_args = list(args) if args else _default_compat_args(exe)
         icon_png = ensure_exe_icon_png(exe, icons_dir)
-        from opengame.game_profiles import resolve_game_profile
-
-        cfg = manager.load_config(bottle_name)
         resolved_prof = resolve_game_profile(bdir, exe, cfg)
         app_id = hashlib.sha1(f"{name}:{resolved}".encode("utf-8")).hexdigest()[:12]
         apps.append(
@@ -433,7 +479,13 @@ def discover_bottle_apps(manager: BottleManager, bottle_name: str) -> list[Disco
                     if parsed.working_dir
                     else target_posix.parent
                 )
-                parsed_args = shlex.split(parsed.arguments, posix=False) if parsed.arguments else []
+                if parsed.arguments:
+                    try:
+                        parsed_args = shlex.split(parsed.arguments, posix=False)
+                    except ValueError:
+                        parsed_args = parsed.arguments.split()
+                else:
+                    parsed_args = []
                 if not parsed_args:
                     parsed_args = _default_compat_args(target_posix)
                 register_app(
@@ -464,6 +516,21 @@ def discover_bottle_apps(manager: BottleManager, bottle_name: str) -> list[Disco
         "windows photo viewer",
         "windows powershell",
     }
+    prune_asset_dirs = {
+        "content",
+        "paks",
+        "assets",
+        "movies",
+        "audio",
+        "sound",
+        "saved",
+        "logs",
+        "cache",
+        "shaders",
+        "redist",
+        "_commonredist",
+        ".egstore",
+    }
     for sroot in scan_roots:
         if not sroot.is_dir():
             continue
@@ -474,20 +541,35 @@ def discover_bottle_apps(manager: BottleManager, bottle_name: str) -> list[Disco
                 continue
             if sroot.name.lower() == "rockstar games" and top.name.lower() in ("launcher", "social club"):
                 continue
-            for exe in sorted(top.rglob("*.exe")):
-                rel_parts = exe.relative_to(top).parts
-                if len(rel_parts) > 4:
-                    continue
-                rel_low = [p.lower() for p in rel_parts[:-1]]
-                if top.name.lower() == "steam" and rel_low and rel_low[0] in ("bin", "package", "tenfoot"):
-                    continue
-                if top.name.lower() == "epic games" and any(p in ("engine", "portal", "epic online services") for p in rel_low):
-                    continue
-                low = exe.name.lower()
-                if any(tok in low for tok in SKIP_EXE_PATTERNS):
-                    continue
-                register_app(exe.stem, exe, kind="app")
-                if len(apps) >= 50:
-                    return apps
+            top_low = top.name.lower()
+            base_depth = len(top.parts)
+            for dirpath, dirnames, filenames in os.walk(top):
+                cur_dir = Path(dirpath)
+                depth = len(cur_dir.parts) - base_depth
+                dirnames.sort()
+                if depth >= 3:
+                    dirnames.clear()
+                else:
+                    pruned: list[str] = []
+                    for d in dirnames:
+                        d_low = d.lower()
+                        if d_low in prune_asset_dirs:
+                            continue
+                        if top_low == "steam" and depth == 0 and d_low in ("bin", "package", "tenfoot"):
+                            continue
+                        if top_low == "epic games" and d_low in ("engine", "portal", "epic online services"):
+                            continue
+                        pruned.append(d)
+                    dirnames[:] = pruned
+                for fname in sorted(filenames):
+                    low = fname.lower()
+                    if not low.endswith(".exe"):
+                        continue
+                    if any(tok in low for tok in SKIP_EXE_PATTERNS):
+                        continue
+                    exe = cur_dir / fname
+                    register_app(exe.stem, exe, kind="app")
+                    if len(apps) >= 50:
+                        return apps
 
     return apps

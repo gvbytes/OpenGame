@@ -279,7 +279,10 @@ def install_opengame_runtime(
     dxmt_extract = stage / "dxmt"
     dxmt_extract.mkdir()
     with tarfile.open(dxmt_tar, "r:gz") as tf:
-        tf.extractall(dxmt_extract)
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dxmt_extract, filter="data")
+        else:
+            tf.extractall(dxmt_extract)
     dxmt_v_dirs = [p for p in dxmt_extract.rglob("x86_64-unix") if p.is_dir()]
     dxmt_src = dxmt_v_dirs[0].parent if dxmt_v_dirs else None
 
@@ -549,6 +552,11 @@ def build_wine_env(
     # Keep QtWebEngine (EA app) & Edge WebView2 compositors in-process under Wine macdrv
     env.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--in-process-gpu --disable-gpu --no-sandbox")
     env.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--in-process-gpu --disable-gpu --no-sandbox")
+    # Disable Epic Online Services DirectX/Vulkan overlay hooks for higher FPS & lower stutter
+    env.setdefault("EOS_OVERLAY_ENABLE_D3D11_WIN64", "0")
+    env.setdefault("EOS_OVERLAY_ENABLE_D3D12_WIN64", "0")
+    env.setdefault("EOS_OVERLAY_ENABLE_VULKAN_WIN64", "0")
+    env.setdefault("EOS_OVERLAY_ENABLE_OPENGL_WIN64", "0")
     env["MVK_CONFIG_FAST_MATH_ENABLED"] = "1"
     env["MVK_CONFIG_RESUME_LOST_DEVICE"] = "1"
     env["WINEDEBUG"] = "+err,+warn" if config.debug_logging else "-all"
@@ -592,8 +600,10 @@ def build_wine_env(
 
     # Graphics translation backend
     overrides = dict(config.dll_overrides)
-    # Prevent Wine from hijacking macOS file associations
+    # Prevent Wine from hijacking macOS file associations & disable Steam DX overlay hook for higher FPS
     overrides.setdefault("winemenubuilder.exe", "b")
+    overrides.setdefault("gameoverlayrenderer64", "d")
+    overrides.setdefault("gameoverlayrenderer", "d")
 
     if config.graphics_backend == GraphicsBackend.AUTO:
         # Auto Metal: DX10/11 via DXMT + DX12 via D3DMetal
@@ -621,6 +631,7 @@ def build_wine_env(
                 # Wine ntdll.so ABI hook for locating Apple GPTK libd3dshared.dylib
                 env["CX_APPLEGPTK_LIBD3DSHARED_PATH"] = str(libd3d)
         env["D3DM_ENABLE_METALFX"] = "1" if config.enable_dlss else "0"
+        env.setdefault("D3DM_SUPPORT_DXR", "0")
 
     elif config.graphics_backend == GraphicsBackend.DXMT and runtime.dxmt_wine_dir:
         if runtime.supports_ntdll_backend_vars:
@@ -643,6 +654,7 @@ def build_wine_env(
             if libd3d.is_file():
                 env["CX_APPLEGPTK_LIBD3DSHARED_PATH"] = str(libd3d)
         env["D3DM_ENABLE_METALFX"] = "1" if config.enable_dlss else "0"
+        env.setdefault("D3DM_SUPPORT_DXR", "0")
 
     elif config.graphics_backend == GraphicsBackend.DXVK and runtime.dxvk_wine_dir:
         if runtime.supports_ntdll_backend_vars:

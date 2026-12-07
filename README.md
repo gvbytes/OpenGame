@@ -36,7 +36,7 @@ Download the app, click Install on Steam or Epic Games Store, sign in to your ac
 | Platform | Status | Default Backend |
 | --- | --- | --- |
 | Steam | Verified | D3DMetal + MSync |
-| Epic Games Store | Verified | DXMT + MSync |
+| Epic Games Store | Verified | D3DMetal + MSync (isolated DXVK launcher shim) |
 | GOG Galaxy | Beta (In Development) | D3DMetal + MSync |
 | Battle.net | Beta (In Development) | D3DMetal + MSync |
 | EA app | Beta (In Development) | D3DMetal + MSync |
