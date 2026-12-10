@@ -22,8 +22,13 @@ from opengame.launcher import create_app_wrapper, open_bottle_shell, run_in_bott
 from opengame.models import GraphicsBackend, SyncMode, WindowsVersion
 from opengame.runtime import (
     RuntimeErrorOpenGame,
+    clear_d3dmetal_shader_cache,
     discover_runtimes,
+    ensure_runtime_signed,
+    import_gptk_dmg,
     install_opengame_runtime,
+    run_system_diagnostics,
+    select_runtime,
 )
 from opengame.shortcuts import discover_bottle_apps
 
@@ -71,6 +76,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--dlss", choices=["on", "off"])
     p_cfg.add_argument("--debug", choices=["on", "off"])
     p_cfg.add_argument("--virtual-desktop", choices=["on", "off"])
+    p_cfg.add_argument("--app-nap", choices=["on", "off"], help="Prevent macOS App Nap throttling for games.")
+    p_cfg.add_argument(
+        "--ps-controller-fix",
+        choices=["on", "off"],
+        help="Route PlayStation DualShock 4/DualSense through SDL to XInput (DisableHidraw).",
+    )
     p_cfg.add_argument("--description", default=None)
 
     p_store = sub.add_parser("install-store", help="Install or launch a game store.")
@@ -166,6 +177,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("name", help="Bottle name")
     p_tune.add_argument("--force", action="store_true", help="Re-apply tuning even if already tuned once")
 
+    p_diag = sub.add_parser("diagnostics", help="Check Rosetta, Wine signatures, D3DMetal, App Nap, and caches.")
+    p_diag.add_argument("--fix", action="store_true", help="Re-sign any Wine binaries with invalid signatures.")
+
+    sub.add_parser("clear-shader-cache", help="Clear macOS D3DMetal compiled shader caches.")
+
+    p_gptk = sub.add_parser("import-gptk", help="Upgrade D3DMetal in installed runtimes from an Apple GPTK .dmg.")
+    p_gptk.add_argument("dmg", type=Path, help="Path to Apple Game Porting Toolkit .dmg")
+
     return parser
 
 
@@ -236,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
                 enable_dlss=(args.dlss == "on") if args.dlss else None,
                 debug_logging=(args.debug == "on") if args.debug else None,
                 virtual_desktop=(args.virtual_desktop == "on") if args.virtual_desktop else None,
+                prevent_app_nap=(args.app_nap == "on") if args.app_nap else None,
+                playstation_controller_fix=(args.ps_controller_fix == "on") if args.ps_controller_fix else None,
                 description=args.description,
             )
             print(json.dumps(cfg.to_dict(), indent=2))
@@ -262,8 +283,19 @@ def main(argv: list[str] | None = None) -> int:
             bdir = manager.bottle_path(args.name)
             fonts = manager.bridge_macos_fonts(bdir)
             cleared = manager.clear_webcache(args.name)
+            rt = select_runtime(cfg, runtimes_dir=args.runtimes_dir)
+            resigned = ensure_runtime_signed(rt.root) if rt is not None else []
             manager.apply_bottle_registry(cfg)
-            print(json.dumps({"fonts_added": fonts, "caches_cleared": cleared}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "fonts_added": fonts,
+                        "caches_cleared": cleared,
+                        "resigned_binaries": len(resigned),
+                    },
+                    indent=2,
+                )
+            )
             return 0
 
         if args.command == "kill":
@@ -475,6 +507,23 @@ def main(argv: list[str] | None = None) -> int:
                     indent=2,
                 )
             )
+            return 0
+
+        if args.command == "diagnostics":
+            report = run_system_diagnostics(
+                runtimes_dir=args.runtimes_dir,
+                fix_signatures=args.fix,
+            )
+            print(json.dumps(report, indent=2))
+            return 0
+
+        if args.command == "clear-shader-cache":
+            print(json.dumps(clear_d3dmetal_shader_cache(), indent=2))
+            return 0
+
+        if args.command == "import-gptk":
+            res = import_gptk_dmg(args.dmg, runtimes_dir=args.runtimes_dir)
+            print(json.dumps(res, indent=2))
             return 0
 
     except (BottleError, RuntimeErrorOpenGame) as exc:

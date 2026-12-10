@@ -40,6 +40,18 @@ swiftc \
   "$ROOT_DIR/macos/OpenGame/OpenGameApp.swift" \
   -o "$MACOS/$APP_NAME"
 
+echo "Compiling universal App Nap guard (x86_64 + arm64)..."
+clang \
+  -O2 \
+  -arch x86_64 \
+  -arch arm64 \
+  -mmacosx-version-min=14.0 \
+  -dynamiclib \
+  -fobjc-arc \
+  -framework Foundation \
+  "$ROOT_DIR/macos/Native/no_app_nap.m" \
+  -o "$RESOURCES/libopengame_no_app_nap.dylib"
+
 echo "Bundling OpenGame Python core and Platform Icons..."
 cp -R "$ROOT_DIR/opengame" "$RESOURCES/opengame"
 cp -R "$ROOT_DIR/macos/Resources/PlatformIcons" "$RESOURCES/PlatformIcons"
@@ -85,5 +97,6 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 PLIST
 
 xattr -cr "$APP_DIR"
+codesign --force --sign - "$RESOURCES/libopengame_no_app_nap.dylib"
 codesign --force --deep --sign - "$APP_DIR"
 echo "Successfully built and signed: $APP_DIR"

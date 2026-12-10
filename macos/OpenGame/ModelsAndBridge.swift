@@ -16,6 +16,8 @@ struct Bottle: Codable, Identifiable, Hashable {
     var enable_dlss: Bool
     var debug_logging: Bool
     var virtual_desktop: Bool = false
+    var prevent_app_nap: Bool = true
+    var playstation_controller_fix: Bool = false
     var runtime_name: String?
     var description: String
     var path: String?
@@ -24,7 +26,8 @@ struct Bottle: Codable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case name, windows_version, arch, graphics_backend, sync_mode
         case metal_hud, retina_mode, advertise_avx, enable_dlss
-        case debug_logging, virtual_desktop, runtime_name, description, path, running
+        case debug_logging, virtual_desktop, prevent_app_nap, playstation_controller_fix
+        case runtime_name, description, path, running
     }
 }
 
@@ -42,6 +45,8 @@ extension Bottle {
         enable_dlss = try c.decode(Bool.self, forKey: .enable_dlss)
         debug_logging = try c.decode(Bool.self, forKey: .debug_logging)
         virtual_desktop = try c.decodeIfPresent(Bool.self, forKey: .virtual_desktop) ?? false
+        prevent_app_nap = try c.decodeIfPresent(Bool.self, forKey: .prevent_app_nap) ?? true
+        playstation_controller_fix = try c.decodeIfPresent(Bool.self, forKey: .playstation_controller_fix) ?? false
         runtime_name = try c.decodeIfPresent(String.self, forKey: .runtime_name)
         description = try c.decode(String.self, forKey: .description)
         path = try c.decodeIfPresent(String.self, forKey: .path)
@@ -57,9 +62,43 @@ struct RuntimeItem: Codable, Identifiable, Hashable {
     let wine_bin: String
     let supports_dxmt: Bool
     let supports_d3dmetal: Bool
+    let d3dmetal_version: String?
     let supports_dxvk: Bool
     let supports_msync: Bool
     let source: String
+}
+
+struct DiagnosticsHardware: Codable {
+    let chip: String
+    let gpu_cores: Int
+    let ram_gb: Int
+    let tier: String
+}
+
+struct DiagnosticsRuntimeCheck: Codable, Identifiable {
+    var id: String { name }
+    let name: String
+    let version: String
+    let d3dmetal_version: String?
+    let signatures_valid: Bool
+}
+
+struct DiagnosticsShaderCache: Codable {
+    let path: String?
+    let exists: Bool
+    let entries: Int
+    let size_bytes: Int64
+}
+
+struct DiagnosticsReport: Codable {
+    let hardware: DiagnosticsHardware
+    let rosetta_installed: Bool
+    let app_nap_guard_available: Bool
+    let runtimes: [DiagnosticsRuntimeCheck]
+    let resigned_binaries: [String]
+    let d3dmetal_shader_cache: DiagnosticsShaderCache
+    let recent_app_nap_throttle_events: Int?
+    let recent_gpu_memory_eviction_events: Int?
 }
 
 struct StoreItem: Codable, Identifiable, Hashable {
@@ -945,6 +984,8 @@ final class OpenGameState: ObservableObject {
         dlss: Bool,
         debugLog: Bool,
         virtualDesktop: Bool,
+        preventAppNap: Bool = true,
+        psControllerFix: Bool = false,
         description: String? = nil
     ) async {
         do {
@@ -959,6 +1000,8 @@ final class OpenGameState: ObservableObject {
                 "--dlss", dlss ? "on" : "off",
                 "--debug", debugLog ? "on" : "off",
                 "--virtual-desktop", virtualDesktop ? "on" : "off",
+                "--app-nap", preventAppNap ? "on" : "off",
+                "--ps-controller-fix", psControllerFix ? "on" : "off",
             ]
             if let runtimeName {
                 args += ["--runtime", runtimeName]
@@ -1060,13 +1103,70 @@ final class OpenGameState: ObservableObject {
 
     func repairBottle(_ bottle: String) async {
         isBusy = true
-        statusText = "Repairing fonts, registry, and clearing CEF caches..."
+        statusText = "Repairing fonts, registry, Wine signatures, and clearing CEF caches..."
         defer { isBusy = false }
         do {
             _ = try await runCLI(["repair", bottle])
-            statusText = "Repaired '\(bottle)' and cleared black-screen caches"
+            statusText = "Repaired '\(bottle)' and verified Wine signatures"
         } catch {
             errorBanner = error.localizedDescription
+        }
+    }
+
+    func clearShaderCache() async {
+        isBusy = true
+        statusText = "Clearing D3DMetal compiled shader cache..."
+        defer { isBusy = false }
+        do {
+            let out = try await runCLI(["clear-shader-cache"])
+            if let data = out.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let removed = obj["removed_entries"] as? Int {
+                statusText = "Cleared \(removed) D3DMetal shader cache folder(s)"
+            } else {
+                statusText = "Cleared D3DMetal shader cache"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    func runDiagnostics(fix: Bool = false) async -> DiagnosticsReport? {
+        do {
+            var cmd = ["diagnostics"]
+            if fix { cmd.append("--fix") }
+            let out = try await runCLI(cmd)
+            let report = try JSONDecoder().decode(DiagnosticsReport.self, from: Data(out.utf8))
+            if fix && !report.resigned_binaries.isEmpty {
+                statusText = "Re-signed \(report.resigned_binaries.count) Wine loader binary(s) for MetalFX"
+            }
+            return report
+        } catch {
+            errorBanner = error.localizedDescription
+            return nil
+        }
+    }
+
+    func importGPTKDmg(_ dmgPath: String) async {
+        isBusy = true
+        statusText = "Importing Apple D3DMetal from GPTK disk image..."
+        defer {
+            isBusy = false
+            progressPercent = nil
+        }
+        do {
+            let out = try await runCLI(["import-gptk", dmgPath], trackProgress: true)
+            await refreshAll()
+            if let data = out.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ver = obj["d3dmetal_version"] as? String {
+                statusText = "Updated D3DMetal to \(ver)"
+            } else {
+                statusText = "Updated D3DMetal from GPTK .dmg"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "GPTK import failed"
         }
     }
 

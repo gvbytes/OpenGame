@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from opengame.models import BottleConfig, GraphicsBackend, RuntimeInfo, SyncMode
 from opengame.progress import emit_log, emit_progress
@@ -41,6 +44,411 @@ DXMT_ARCHIVE = "dxmt-v0.80-builtin.tar.gz"
 OPENGAME_CX24_NAME = "opengame-winecx-24.0.7"
 OPENGAME_WINE11_NAME = "opengame-wine-11.0"
 OPENGAME_RUNTIME_NAME = OPENGAME_WINE11_NAME
+
+_MACHO_MAGICS = (
+    b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
+    b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
+    b"\xce\xfa\xed\xfe",  # MH_MAGIC
+    b"\xfe\xed\xfa\xce",  # MH_CIGAM
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+)
+_VERIFIED_SIGNED_RUNTIMES: set[str] = set()
+
+
+def _is_macho_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def _runtime_loader_binaries(runtime_root: Path) -> list[Path]:
+    candidates = [
+        runtime_root / "bin" / "wine",
+        runtime_root / "bin" / "wineserver",
+        runtime_root / "lib" / "wine" / "x86_64-unix" / "wine",
+    ]
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if not p.exists():
+            continue
+        resolved = p.resolve()
+        if resolved not in seen and _is_macho_file(resolved):
+            seen.add(resolved)
+            found.append(resolved)
+    return found
+
+
+def runtime_signature_status(runtime_root: Path) -> dict[str, Any]:
+    """Verify ad-hoc / Apple code signatures on Wine loader Mach-O binaries."""
+    binaries: list[dict[str, Any]] = []
+    all_valid = True
+    for bpath in _runtime_loader_binaries(runtime_root):
+        res = subprocess.run(
+            ["/usr/bin/codesign", "--verify", str(bpath)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ok = res.returncode == 0
+        if not ok:
+            all_valid = False
+        detail = (res.stderr or res.stdout).strip()
+        binaries.append({"path": str(bpath), "valid": ok, "detail": detail})
+    return {"runtime": runtime_root.name, "valid": all_valid, "binaries": binaries}
+
+
+def ensure_runtime_signed(runtime_root: Path, *, force: bool = False) -> list[str]:
+    """Ensure Wine loader Mach-O binaries have valid code signatures (required for MetalFX/ANE)."""
+    cache_key = str(runtime_root.resolve()) if runtime_root.exists() else str(runtime_root)
+    if not force and cache_key in _VERIFIED_SIGNED_RUNTIMES:
+        return []
+    resigned: list[str] = []
+    all_ok = True
+    for bpath in _runtime_loader_binaries(runtime_root):
+        needs_sign = force
+        if not needs_sign:
+            chk = subprocess.run(
+                ["/usr/bin/codesign", "--verify", str(bpath)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            needs_sign = chk.returncode != 0
+        if needs_sign:
+            sign = subprocess.run(
+                ["/usr/bin/codesign", "--force", "--sign", "-", str(bpath)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if sign.returncode == 0:
+                resigned.append(str(bpath))
+            else:
+                all_ok = False
+    if all_ok:
+        _VERIFIED_SIGNED_RUNTIMES.add(cache_key)
+    return resigned
+
+
+def detect_d3dmetal_version(d3dmetal_ext_dir: Path | None) -> str | None:
+    """Read D3DMetal.framework version (e.g. '4.0b3') from its Info.plist."""
+    if d3dmetal_ext_dir is None:
+        return None
+    for rel in (
+        Path("D3DMetal.framework/Versions/A/Resources/Info.plist"),
+        Path("D3DMetal.framework/Resources/Info.plist"),
+    ):
+        plist_path = d3dmetal_ext_dir / rel
+        if plist_path.is_file():
+            try:
+                with plist_path.open("rb") as fh:
+                    info = plistlib.load(fh)
+                ver = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion")
+                if ver:
+                    return str(ver).strip()
+            except (OSError, plistlib.InvalidFileException):
+                pass
+    return None
+
+
+def find_no_app_nap_dylib() -> Path | None:
+    """Locate the bundled universal libopengame_no_app_nap.dylib helper."""
+    pkg_parent = Path(__file__).resolve().parent.parent
+    candidates = (
+        pkg_parent / "libopengame_no_app_nap.dylib",
+        pkg_parent / "build" / "OpenGame.app" / "Contents" / "Resources" / "libopengame_no_app_nap.dylib",
+        default_app_support_dir() / "lib" / "libopengame_no_app_nap.dylib",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def apply_app_nap_suppression(
+    env: dict[str, str],
+    config: BottleConfig,
+    *,
+    dylib_path: Path | None = None,
+) -> bool:
+    """Inject OpenGame's per-process App Nap guard into Wine game launches."""
+    if not config.prevent_app_nap:
+        env.pop("OPENGAME_DISABLE_APP_NAP", None)
+        return False
+    dylib = dylib_path if dylib_path is not None else find_no_app_nap_dylib()
+    if dylib is None or not dylib.is_file():
+        return False
+    dylib_str = str(dylib)
+    existing = [p for p in env.get("DYLD_INSERT_LIBRARIES", "").split(":") if p]
+    if dylib_str not in existing:
+        existing.append(dylib_str)
+    env["DYLD_INSERT_LIBRARIES"] = ":".join(existing)
+    env["OPENGAME_DISABLE_APP_NAP"] = "1"
+    return True
+
+
+def d3dmetal_shader_cache_dir() -> Path | None:
+    """Return macOS's per-user D3DMetal compiled shader cache directory (`.../C/d3dm`)."""
+    base: str | None = None
+    try:
+        base = os.confstr("CS_DARWIN_USER_CACHE_DIR")
+    except (AttributeError, OSError, ValueError):
+        base = None
+    if not base:
+        try:
+            out = subprocess.check_output(
+                ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"],
+                text=True,
+                timeout=2.0,
+            ).strip()
+            if out:
+                base = out
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return Path(base) / "d3dm"
+
+
+def inspect_d3dmetal_shader_cache(cache_dir: Path | None = None) -> dict[str, Any]:
+    """Summarize the D3DMetal compiled shader cache size and entry count."""
+    d3dm_dir = cache_dir if cache_dir is not None else d3dmetal_shader_cache_dir()
+    if d3dm_dir is None or not d3dm_dir.is_dir():
+        return {
+            "path": str(d3dm_dir) if d3dm_dir else None,
+            "exists": False,
+            "entries": 0,
+            "size_bytes": 0,
+        }
+    entries = 0
+    total_bytes = 0
+    try:
+        for child in d3dm_dir.iterdir():
+            entries += 1
+            if child.is_file():
+                total_bytes += child.stat().st_size
+            elif child.is_dir():
+                for root, _, files in os.walk(child):
+                    for f in files:
+                        try:
+                            total_bytes += (Path(root) / f).stat().st_size
+                        except OSError:
+                            pass
+    except OSError:
+        pass
+    return {
+        "path": str(d3dm_dir),
+        "exists": True,
+        "entries": entries,
+        "size_bytes": total_bytes,
+    }
+
+
+def clear_d3dmetal_shader_cache(cache_dir: Path | None = None) -> dict[str, Any]:
+    """Delete cached D3DMetal compiled shaders to resolve post-update corruption or stutters."""
+    d3dm_dir = cache_dir if cache_dir is not None else d3dmetal_shader_cache_dir()
+    before = inspect_d3dmetal_shader_cache(d3dm_dir)
+    removed = 0
+    if d3dm_dir is not None and d3dm_dir.is_dir():
+        for child in list(d3dm_dir.iterdir()):
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return {
+        "path": before["path"],
+        "removed_entries": removed,
+        "freed_bytes": before["size_bytes"] if removed else 0,
+    }
+
+
+def _find_gptk_payload(root: Path) -> tuple[Path, Path | None, Path | None]:
+    """Locate D3DMetal.framework, libd3dshared.dylib, and optional wine/ dir inside a mounted GPTK volume."""
+    fw_candidates = [p for p in root.rglob("D3DMetal.framework") if p.is_dir()]
+    if not fw_candidates:
+        raise RuntimeErrorOpenGame(
+            "D3DMetal.framework was not found inside this DMG. Select an Apple Game Porting Toolkit .dmg."
+        )
+    fw = fw_candidates[0]
+    ext_dir = fw.parent
+    libd3d = ext_dir / "libd3dshared.dylib"
+    if not libd3d.is_file():
+        found_lib = [p for p in root.rglob("libd3dshared.dylib") if p.is_file()]
+        libd3d = found_lib[0] if found_lib else None
+
+    wine_dir: Path | None = None
+    for cand in (
+        ext_dir.parent / "wine",
+        root / "redist" / "lib" / "wine",
+        root / "lib" / "wine",
+    ):
+        if cand.is_dir() and ((cand / "x86_64-windows").is_dir() or (cand / "x86_64-unix").is_dir()):
+            wine_dir = cand
+            break
+    if wine_dir is None:
+        win_dirs = [p.parent for p in root.rglob("x86_64-windows") if p.is_dir() and (p / "d3d12.dll").is_file()]
+        if win_dirs:
+            wine_dir = win_dirs[0]
+    return fw, libd3d, wine_dir
+
+
+def import_gptk_dmg(
+    dmg_path: Path,
+    *,
+    runtimes_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Upgrade D3DMetal inside installed OpenGame runtimes from a user-supplied Apple GPTK .dmg."""
+    src_dmg = dmg_path.expanduser().resolve()
+    if not src_dmg.is_file():
+        raise RuntimeErrorOpenGame(f"GPTK disk image not found: {src_dmg}")
+
+    runtimes = discover_runtimes(runtimes_dir=runtimes_dir)
+    if not runtimes:
+        raise RuntimeErrorOpenGame("No OpenGame Wine runtimes installed yet. Install the gaming engine first.")
+
+    emit_progress(10.0, f"Mounting {src_dmg.name}...")
+    mount_point = Path(tempfile.mkdtemp(prefix="opengame-gptk-"))
+    attached = False
+    try:
+        res = subprocess.run(
+            [
+                "/usr/bin/hdiutil",
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-mountpoint",
+                str(mount_point),
+                str(src_dmg),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            raise RuntimeErrorOpenGame(f"Failed to mount GPTK DMG: {err or 'hdiutil attach failed'}")
+        attached = True
+
+        emit_progress(35.0, "Inspecting Apple D3DMetal payload...")
+        fw_src, libd3d_src, wine_src = _find_gptk_payload(mount_point)
+        new_version = detect_d3dmetal_version(fw_src.parent) or "unknown"
+
+        updated_names: list[str] = []
+        total = max(len(runtimes), 1)
+        for idx, rt in enumerate(runtimes, start=1):
+            pct = 45.0 + 50.0 * (idx / total)
+            emit_progress(pct, f"Updating D3DMetal ({new_version}) in {rt.name}...")
+            ext_dst = rt.root / "renderer" / "d3dmetal" / "external"
+            ext_dst.mkdir(parents=True, exist_ok=True)
+            fw_dst = ext_dst / "D3DMetal.framework"
+            if fw_dst.exists() or fw_dst.is_symlink():
+                shutil.rmtree(fw_dst) if fw_dst.is_dir() and not fw_dst.is_symlink() else fw_dst.unlink()
+            shutil.copytree(fw_src, fw_dst, symlinks=True)
+            if libd3d_src is not None and libd3d_src.is_file():
+                shutil.copy2(libd3d_src, ext_dst / "libd3dshared.dylib")
+
+            if wine_src is not None:
+                wine_dst = rt.root / "renderer" / "d3dmetal" / "wine"
+                _copy_tree_contents(wine_src, wine_dst)
+
+            subprocess.run(["/usr/bin/xattr", "-cr", str(rt.root / "renderer" / "d3dmetal")], check=False)
+            ensure_runtime_signed(rt.root)
+            updated_names.append(rt.name)
+
+        emit_progress(100.0, f"Updated D3DMetal to {new_version} across {len(updated_names)} runtime(s).")
+        return {
+            "d3dmetal_version": new_version,
+            "updated_runtimes": updated_names,
+            "has_wine_dlls": wine_src is not None,
+        }
+    finally:
+        if attached:
+            subprocess.run(
+                ["/usr/bin/hdiutil", "detach", str(mount_point), "-force"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        shutil.rmtree(mount_point, ignore_errors=True)
+
+
+def _count_macos_log_matches(predicate: str, needle: str, *, minutes: int = 30) -> int | None:
+    """Count matching lines in macOS unified logs over the last `minutes` (best-effort)."""
+    if not Path("/usr/bin/log").is_file():
+        return None
+    try:
+        res = subprocess.run(
+            ["/usr/bin/log", "show", "--last", f"{minutes}m", "--predicate", predicate],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return sum(1 for ln in res.stdout.splitlines() if needle in ln)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def run_system_diagnostics(
+    *,
+    runtimes_dir: Path | None = None,
+    fix_signatures: bool = False,
+) -> dict[str, Any]:
+    """Inspect Rosetta, Wine signatures, D3DMetal, App Nap guard, shader cache, and macOS throttle logs."""
+    from opengame.perf_tuner import detect_apple_silicon
+
+    hw = detect_apple_silicon()
+    rosetta_ok = Path("/Library/Apple/usr/share/rosetta/rosetta").exists()
+    runtimes = discover_runtimes(runtimes_dir=runtimes_dir)
+
+    resigned: list[str] = []
+    runtime_checks: list[dict[str, Any]] = []
+    for rt in runtimes:
+        if fix_signatures:
+            resigned.extend(ensure_runtime_signed(rt.root, force=False))
+        sig = runtime_signature_status(rt.root)
+        runtime_checks.append(
+            {
+                "name": rt.name,
+                "version": rt.version,
+                "d3dmetal_version": rt.d3dmetal_version,
+                "signatures_valid": sig["valid"],
+                "binaries": sig["binaries"],
+            }
+        )
+
+    dylib = find_no_app_nap_dylib()
+    shader_cache = inspect_d3dmetal_shader_cache()
+    app_nap_events = _count_macos_log_matches(
+        'process == "runningboardd" AND eventMessage CONTAINS "Set AppNap state" AND eventMessage CONTAINS "wine"',
+        "cpu:Y",
+    )
+    gpu_evict_events = _count_macos_log_matches(
+        'process == "kernel" AND eventMessage CONTAINS "FAILED To Free"',
+        "FAILED To Free",
+    )
+
+    return {
+        "hardware": hw.to_dict(),
+        "rosetta_installed": rosetta_ok,
+        "app_nap_guard_available": dylib is not None,
+        "app_nap_guard_path": str(dylib) if dylib else None,
+        "runtimes": runtime_checks,
+        "resigned_binaries": resigned,
+        "d3dmetal_shader_cache": shader_cache,
+        "recent_app_nap_throttle_events": app_nap_events,
+        "recent_gpu_memory_eviction_events": gpu_evict_events,
+    }
 
 
 class RuntimeErrorOpenGame(RuntimeError):
@@ -204,6 +612,8 @@ def _assemble_single_runtime(
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(assembled), str(target))
     subprocess.run(["xattr", "-cr", str(target)], check=False)
+    # Re-sign Wine binaries ad-hoc after install_name_tool so macOS Neural Engine / MetalFX temporal works
+    ensure_runtime_signed(target, force=True)
 
     inspected = inspect_runtime_dir(target)
     if inspected is None:
@@ -381,6 +791,7 @@ def inspect_runtime_dir(root: Path, source: str = "opengame") -> RuntimeInfo | N
         gstreamer_plugins=gst_plugins,
         supports_msync=supports_msync,
         supports_ntdll_backend_vars=supports_ntdll_vars,
+        d3dmetal_version=detect_d3dmetal_version(d3dm_ext if d3dm_ext.is_dir() else None),
         source=source,
     )
 
@@ -534,6 +945,7 @@ def build_wine_env(
         "WINEESYNC",
         "MTL_HUD_ENABLED",
         "ROSETTA_ADVERTISE_AVX",
+        "OPENGAME_DISABLE_APP_NAP",
     ):
         env.pop(key, None)
 
@@ -600,8 +1012,9 @@ def build_wine_env(
 
     # Graphics translation backend
     overrides = dict(config.dll_overrides)
-    # Prevent Wine from hijacking macOS file associations & disable Steam DX overlay hook for higher FPS
+    # Prevent Wine from hijacking macOS file associations, spawning winedbg, or loading Steam DX overlay
     overrides.setdefault("winemenubuilder.exe", "b")
+    overrides.setdefault("winedbg.exe", "d")
     overrides.setdefault("gameoverlayrenderer64", "d")
     overrides.setdefault("gameoverlayrenderer", "d")
 

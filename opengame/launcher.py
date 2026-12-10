@@ -14,8 +14,11 @@ from pathlib import Path
 from opengame.bottle import BottleError, BottleManager
 from opengame.runtime import (
     OPENGAME_WINE11_NAME,
+    apply_app_nap_suppression,
     build_wine_env,
     discover_runtimes,
+    ensure_runtime_signed,
+    find_no_app_nap_dylib,
     posix_to_win_path,
     select_runtime,
     win_to_posix_path,
@@ -380,9 +383,11 @@ def run_in_bottle(
         env.update(extra_env)
 
     if not wait:
+        ensure_runtime_signed(runtime.root)
         manager.ensure_core_fonts_registered(config, runtime=runtime, env=env)
         if is_epic:
             _ensure_epic_online_services(bdir, runtime, env)
+        apply_app_nap_suppression(env, config)
     if ntpath.basename(wine_target).lower() == "steam.exe" or ntpath.basename(target).lower() == "steam.exe":
         manager.ensure_steam_webhelper_compat(config, runtime=runtime, env=env)
         env.setdefault(
@@ -626,6 +631,7 @@ def create_app_wrapper(
     ):
         effective_config.enable_dlss = True
 
+    ensure_runtime_signed(runtime.root)
     env = build_wine_env(bdir, effective_config, runtime, base_env={})
     manager.ensure_core_fonts_registered(effective_config, runtime=runtime, env=env)
     if is_epic:
@@ -638,6 +644,15 @@ def create_app_wrapper(
         )
     manager.ensure_epic_launcher_compat(effective_config, runtime=runtime, env=env)
     manager.ensure_rockstar_compat(effective_config, runtime=runtime, env=env)
+    if effective_config.prevent_app_nap:
+        src_dylib = find_no_app_nap_dylib()
+        if src_dylib is not None:
+            bundled_dylib = resources_dir / src_dylib.name
+            try:
+                shutil.copy2(src_dylib, bundled_dylib)
+                apply_app_nap_suppression(env, effective_config, dylib_path=bundled_dylib)
+            except OSError:
+                apply_app_nap_suppression(env, effective_config, dylib_path=src_dylib)
     use_virtual_desktop = effective_config.virtual_desktop and profile.is_store_or_system
     wine_target, final_args = _wrap_virtual_desktop(
         bottle_name, use_virtual_desktop, wine_target, final_args
@@ -655,5 +670,8 @@ def create_app_wrapper(
     launch_bin = macos_dir / "launch"
     launch_bin.write_text(script, encoding="utf-8")
     launch_bin.chmod(0o755)
+    bundled_nap = resources_dir / "libopengame_no_app_nap.dylib"
+    if bundled_nap.is_file():
+        subprocess.run(["codesign", "--force", "--sign", "-", str(bundled_nap)], check=False)
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)], check=False)
     return app_bundle

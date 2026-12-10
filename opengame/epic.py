@@ -16,8 +16,10 @@ from opengame.models import GraphicsBackend, SyncMode, WindowsVersion
 from opengame.progress import emit_progress
 from opengame.runtime import (
     OPENGAME_WINE11_NAME,
+    apply_app_nap_suppression,
     build_wine_env,
     default_app_support_dir,
+    ensure_runtime_signed,
     install_opengame_runtime,
     select_runtime,
 )
@@ -308,8 +310,10 @@ def epic_launch_game(
     if exe_posix is not None:
         ensure_embedded_cef_shims(exe_posix)
 
+    ensure_runtime_signed(runtime.root)
     env = build_wine_env(bdir, cfg, runtime)
     manager.ensure_core_fonts_registered(cfg, runtime=runtime, env=env)
+    apply_app_nap_suppression(env, cfg)
     logs_dir = bdir / "Logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / f"epic_{app_name}.log"

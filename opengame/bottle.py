@@ -219,6 +219,11 @@ class BottleManager:
             r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]",
             *_WINDOWS_FONT_REG_LINES,
             "",
+            r"[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]",
+            '"Enable SDL"=dword:00000001',
+            '"Map Controllers"=dword:00000001',
+            '"DisableHidraw"=dword:00000001' if config.playstation_controller_fix else '"DisableHidraw"=-',
+            "",
             *_steam_webhelper_reg_lines(),
         ]
         self._apply_reg_lines(bdir, runtime, env, lines)
@@ -601,6 +606,8 @@ class BottleManager:
         advertise_avx: bool | None = None,
         enable_dlss: bool | None = None,
         debug_logging: bool | None = None,
+        prevent_app_nap: bool | None = None,
+        playstation_controller_fix: bool | None = None,
         description: str | None = None,
     ) -> BottleConfig:
         cfg = self.load_config(name)
@@ -636,6 +643,12 @@ class BottleManager:
             cfg.enable_dlss = enable_dlss
         if debug_logging is not None:
             cfg.debug_logging = debug_logging
+        if prevent_app_nap is not None:
+            cfg.prevent_app_nap = prevent_app_nap
+        if playstation_controller_fix is not None and playstation_controller_fix != cfg.playstation_controller_fix:
+            cfg.playstation_controller_fix = playstation_controller_fix
+            update_reg = True
+            restart_server = True
         if description is not None:
             cfg.description = description
 

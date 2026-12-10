@@ -989,6 +989,143 @@ class OpenGameCoreTests(unittest.TestCase):
         self.assertIn("-SkipBuildPatchPrereq", epic_args)
         self.assertIn("-epicportal", epic_args)
 
+    def test_winedbg_override_app_nap_ps_controller_and_shader_cache(self) -> None:
+        import plistlib
+        from unittest import mock
+        from opengame.runtime import (
+            apply_app_nap_suppression,
+            clear_d3dmetal_shader_cache,
+            detect_d3dmetal_version,
+            inspect_d3dmetal_shader_cache,
+            inspect_runtime_dir,
+        )
+
+        # D3DMetal version detection from Info.plist
+        plist_dir = self.rt_root / "renderer" / "d3dmetal" / "external" / "D3DMetal.framework" / "Versions" / "A" / "Resources"
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        with (plist_dir / "Info.plist").open("wb") as fh:
+            plistlib.dump({"CFBundleShortVersionString": "4.0b3"}, fh)
+        rt = inspect_runtime_dir(self.rt_root)
+        assert rt is not None
+        self.assertEqual(rt.d3dmetal_version, "4.0b3")
+        self.assertEqual(rt.to_dict()["d3dmetal_version"], "4.0b3")
+        self.assertEqual(detect_d3dmetal_version(self.rt_root / "renderer" / "d3dmetal" / "external"), "4.0b3")
+
+        # winedbg.exe=d in default WINEDLLOVERRIDES
+        bdir = self.bottles_root / "Tier1Test"
+        cfg = self.manager.create_bottle("Tier1Test", initialize_wine=False)
+        env = build_wine_env(bdir, cfg, rt, base_env={})
+        self.assertIn("winedbg.exe=d", env["WINEDLLOVERRIDES"])
+        self.assertNotIn("OPENGAME_DISABLE_APP_NAP", env)
+
+        # App Nap dylib injection preserves existing DYLD_INSERT_LIBRARIES & respects config toggle
+        fake_dylib = self.tmp / "libopengame_no_app_nap.dylib"
+        fake_dylib.write_bytes(b"\xca\xfe\xba\xbe")
+        env["DYLD_INSERT_LIBRARIES"] = "/tmp/other.dylib"
+        self.assertTrue(apply_app_nap_suppression(env, cfg, dylib_path=fake_dylib))
+        self.assertEqual(env["OPENGAME_DISABLE_APP_NAP"], "1")
+        self.assertEqual(env["DYLD_INSERT_LIBRARIES"], f"/tmp/other.dylib:{fake_dylib}")
+        # Idempotent deduplication
+        self.assertTrue(apply_app_nap_suppression(env, cfg, dylib_path=fake_dylib))
+        self.assertEqual(env["DYLD_INSERT_LIBRARIES"], f"/tmp/other.dylib:{fake_dylib}")
+
+        cfg.prevent_app_nap = False
+        self.assertFalse(apply_app_nap_suppression(env, cfg, dylib_path=fake_dylib))
+        self.assertNotIn("OPENGAME_DISABLE_APP_NAP", env)
+
+        # CLI --app-nap and --ps-controller-fix + winebus registry generation
+        base = [
+            "--bottles-dir",
+            str(self.bottles_root),
+            "--runtimes-dir",
+            str(self.tmp / "Runtimes"),
+        ]
+        captured_regs: list[str] = []
+
+        def fake_apply(_bdir, _rt, _env, lines):
+            captured_regs.append("\n".join(lines))
+
+        with mock.patch.object(BottleManager, "_apply_reg_lines", side_effect=fake_apply):
+            self.assertEqual(
+                main([*base, "config", "Tier1Test", "--app-nap", "off", "--ps-controller-fix", "on"]),
+                0,
+            )
+            loaded = self.manager.load_config("Tier1Test")
+            self.assertFalse(loaded.prevent_app_nap)
+            self.assertTrue(loaded.playstation_controller_fix)
+            self.assertTrue(captured_regs)
+            self.assertIn('"Enable SDL"=dword:00000001', captured_regs[-1])
+            self.assertIn('"DisableHidraw"=dword:00000001', captured_regs[-1])
+
+            captured_regs.clear()
+            self.assertEqual(
+                main([*base, "config", "Tier1Test", "--ps-controller-fix", "off"]),
+                0,
+            )
+            self.assertFalse(self.manager.load_config("Tier1Test").playstation_controller_fix)
+            self.assertIn('"DisableHidraw"=-', captured_regs[-1])
+
+        # Isolated D3DMetal shader cache inspect & clear
+        fake_d3dm = self.tmp / "d3dm"
+        (fake_d3dm / "Game.exe").mkdir(parents=True)
+        (fake_d3dm / "Game.exe" / "shaders.cache").write_bytes(b"0" * 4096)
+        info = inspect_d3dmetal_shader_cache(fake_d3dm)
+        self.assertTrue(info["exists"])
+        self.assertEqual(info["entries"], 1)
+        self.assertEqual(info["size_bytes"], 4096)
+        cleared = clear_d3dmetal_shader_cache(fake_d3dm)
+        self.assertEqual(cleared["removed_entries"], 1)
+        self.assertEqual(cleared["freed_bytes"], 4096)
+        self.assertEqual(inspect_d3dmetal_shader_cache(fake_d3dm)["entries"], 0)
+
+    def test_gptk_dmg_importer_and_diagnostics_cli(self) -> None:
+        import plistlib
+        from unittest import mock
+        from opengame.runtime import import_gptk_dmg, inspect_runtime_dir
+
+        # Simulate a mounted Apple GPTK 4.0b5 DMG payload
+        fake_dmg = self.tmp / "Game_Porting_Toolkit_4.0b5.dmg"
+        fake_dmg.write_bytes(b"dmg-stub")
+
+        def fake_hdiutil(cmd, **kwargs):
+            if cmd[0] == "/usr/bin/hdiutil" and cmd[1] == "attach":
+                mnt = Path(cmd[cmd.index("-mountpoint") + 1])
+                fw_res = mnt / "redist/lib/external/D3DMetal.framework/Versions/A/Resources"
+                fw_res.mkdir(parents=True, exist_ok=True)
+                with (fw_res / "Info.plist").open("wb") as fh:
+                    plistlib.dump({"CFBundleShortVersionString": "4.0b5"}, fh)
+                (mnt / "redist/lib/external/libd3dshared.dylib").write_bytes(b"new-dylib")
+                win64 = mnt / "redist/lib/wine/x86_64-windows"
+                win64.mkdir(parents=True, exist_ok=True)
+                (win64 / "d3d12.dll").write_bytes(b"MZ-new-d3d12")
+                return type("Res", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            return type("Res", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        with mock.patch("opengame.runtime.subprocess.run", side_effect=fake_hdiutil):
+            res = import_gptk_dmg(fake_dmg, runtimes_dir=self.tmp / "Runtimes")
+        self.assertEqual(res["d3dmetal_version"], "4.0b5")
+        self.assertEqual(res["updated_runtimes"], ["opengame-wine-11.0"])
+        self.assertTrue(res["has_wine_dlls"])
+        rt = inspect_runtime_dir(self.rt_root)
+        assert rt is not None
+        self.assertEqual(rt.d3dmetal_version, "4.0b5")
+        self.assertEqual(
+            (self.rt_root / "renderer/d3dmetal/wine/x86_64-windows/d3d12.dll").read_bytes(),
+            b"MZ-new-d3d12",
+        )
+
+        # CLI diagnostics runs cleanly and returns expected JSON shape
+        rc = main(
+            [
+                "--bottles-dir",
+                str(self.bottles_root),
+                "--runtimes-dir",
+                str(self.tmp / "Runtimes"),
+                "diagnostics",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

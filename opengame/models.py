@@ -43,6 +43,8 @@ class BottleConfig:
     advertise_avx: bool = True
     enable_dlss: bool = False
     debug_logging: bool = False
+    prevent_app_nap: bool = True
+    playstation_controller_fix: bool = False
     runtime_name: str | None = None
     dll_overrides: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
@@ -69,6 +71,8 @@ class BottleConfig:
             advertise_avx=bool(data.get("advertise_avx", True)),
             enable_dlss=bool(data.get("enable_dlss", False)),
             debug_logging=bool(data.get("debug_logging", False)),
+            prevent_app_nap=bool(data.get("prevent_app_nap", True)),
+            playstation_controller_fix=bool(data.get("playstation_controller_fix", False)),
             runtime_name=data.get("runtime_name"),
             dll_overrides=dict(data.get("dll_overrides", {})),
             env=dict(data.get("env", {})),
@@ -95,6 +99,7 @@ class RuntimeInfo:
     gstreamer_plugins: Path | None = None
     supports_msync: bool = False
     supports_ntdll_backend_vars: bool = False
+    d3dmetal_version: str | None = None
     source: str = "opengame"
 
     def to_dict(self) -> dict[str, Any]:
@@ -106,6 +111,7 @@ class RuntimeInfo:
             "wineserver_bin": str(self.wineserver_bin),
             "supports_dxmt": self.dxmt_wine_dir is not None,
             "supports_d3dmetal": self.d3dmetal_wine_dir is not None,
+            "d3dmetal_version": self.d3dmetal_version,
             "supports_dxvk": self.dxvk_wine_dir is not None,
             "supports_msync": self.supports_msync,
             "source": self.source,

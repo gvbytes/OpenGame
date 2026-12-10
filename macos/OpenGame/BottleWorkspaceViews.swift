@@ -429,6 +429,8 @@ private struct BottleInspectorSidebar: View {
     @State private var metalHUD: Bool = false
     @State private var debugLogging: Bool = false
     @State private var virtualDesktop: Bool = false
+    @State private var preventAppNap: Bool = true
+    @State private var psControllerFix: Bool = false
     @State private var descriptionText: String = ""
     @State private var isSyncingFromBottle: Bool = true
 
@@ -444,6 +446,8 @@ private struct BottleInspectorSidebar: View {
         metalHUD = bottle.metal_hud
         debugLogging = bottle.debug_logging
         virtualDesktop = bottle.virtual_desktop
+        preventAppNap = bottle.prevent_app_nap
+        psControllerFix = bottle.playstation_controller_fix
         descriptionText = bottle.description
         DispatchQueue.main.async {
             isSyncingFromBottle = false
@@ -463,6 +467,8 @@ private struct BottleInspectorSidebar: View {
            metalHUD == bottle.metal_hud,
            debugLogging == bottle.debug_logging,
            virtualDesktop == bottle.virtual_desktop,
+           preventAppNap == bottle.prevent_app_nap,
+           psControllerFix == bottle.playstation_controller_fix,
            descriptionText == bottle.description
         {
             return
@@ -477,6 +483,8 @@ private struct BottleInspectorSidebar: View {
         let curHUD = metalHUD
         let curDebug = debugLogging
         let curVirtualDesktop = virtualDesktop
+        let curAppNap = preventAppNap
+        let curPSFix = psControllerFix
         let curDesc = descriptionText
         Task {
             await state.updateBottle(
@@ -491,6 +499,8 @@ private struct BottleInspectorSidebar: View {
                 dlss: curDLSS,
                 debugLog: curDebug,
                 virtualDesktop: curVirtualDesktop,
+                preventAppNap: curAppNap,
+                psControllerFix: curPSFix,
                 description: curDesc
             )
         }
@@ -610,6 +620,12 @@ private struct BottleInspectorSidebar: View {
                         .onChange(of: advertiseAVX) { _, _ in pushUpdate() }
                     Toggle("Metal Performance HUD", isOn: $metalHUD)
                         .onChange(of: metalHUD) { _, _ in pushUpdate() }
+                    Toggle("Prevent App Nap", isOn: $preventAppNap)
+                        .onChange(of: preventAppNap) { _, _ in pushUpdate() }
+                        .help("Keep macOS from throttling long Wine game sessions into App Nap")
+                    Toggle("PlayStation XInput Fix", isOn: $psControllerFix)
+                        .onChange(of: psControllerFix) { _, _ in pushUpdate() }
+                        .help("Route DualShock 4 / DualSense through SDL to XInput (DisableHidraw)")
                     Toggle("Wine Debug Logging", isOn: $debugLogging)
                         .onChange(of: debugLogging) { _, _ in pushUpdate() }
                     Toggle("Virtual Desktop", isOn: $virtualDesktop)
@@ -647,6 +663,9 @@ private struct BottleInspectorSidebar: View {
                     }
                     InspectorActionButton(title: "Repair & Clear Web Caches", icon: "bandage") {
                         Task { await state.repairBottle(bottle.name) }
+                    }
+                    InspectorActionButton(title: "Clear D3DMetal Shader Cache", icon: "flame") {
+                        Task { await state.clearShaderCache() }
                     }
                     InspectorActionButton(title: "Simulate Reboot", icon: "arrow.triangle.2.circlepath") {
                         Task { await state.rebootBottle(bottle.name) }

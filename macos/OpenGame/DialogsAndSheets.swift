@@ -394,8 +394,19 @@ struct EngineManagerSheet: View {
     @EnvironmentObject private var state: OpenGameState
     @Environment(\.dismiss) private var dismiss
 
+    @State private var diagnostics: DiagnosticsReport? = nil
+    @State private var isCheckingHealth: Bool = false
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private var hasInvalidSignatures: Bool {
+        diagnostics?.runtimes.contains(where: { !$0.signatures_valid }) ?? false
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("OpenGame Gaming Engines")
@@ -405,8 +416,27 @@ struct EngineManagerSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Reinstall / Repair Engines") {
-                    Task { await state.installRuntime(force: true) }
+                Button("Import GPTK .dmg…") {
+                    let panel = NSOpenPanel()
+                    panel.title = "Select Apple Game Porting Toolkit (.dmg)"
+                    panel.allowedContentTypes = [UTType(filenameExtension: "dmg") ?? .diskImage]
+                    panel.allowsMultipleSelection = false
+                    if panel.runModal() == .OK, let u = panel.url {
+                        Task {
+                            await state.importGPTKDmg(u.path)
+                            diagnostics = await state.runDiagnostics()
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(state.isBusy || state.runtimes.isEmpty)
+                .help("Upgrade D3DMetal inside installed runtimes from an Apple Game Porting Toolkit .dmg")
+
+                Button("Reinstall / Repair") {
+                    Task {
+                        await state.installRuntime(force: true)
+                        diagnostics = await state.runDiagnostics()
+                    }
                 }
                 .buttonStyle(.bordered)
                 .disabled(state.isBusy)
@@ -417,7 +447,10 @@ struct EngineManagerSheet: View {
                     Text("No gaming engines installed yet.")
                         .font(.headline)
                     Button("Download & Assemble Engines") {
-                        Task { await state.installRuntime() }
+                        Task {
+                            await state.installRuntime()
+                            diagnostics = await state.runDiagnostics()
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(state.isBusy)
@@ -435,7 +468,9 @@ struct EngineManagerSheet: View {
                             Spacer()
                             if rt.supports_msync { EnginePill(text: "MSync") }
                             if rt.supports_dxmt { EnginePill(text: "DXMT") }
-                            if rt.supports_d3dmetal { EnginePill(text: "D3DMetal") }
+                            if rt.supports_d3dmetal {
+                                EnginePill(text: rt.d3dmetal_version.map { "D3DMetal \($0)" } ?? "D3DMetal")
+                            }
                             if rt.supports_dxvk { EnginePill(text: "DXVK") }
                         }
                         Text(rt.root)
@@ -444,7 +479,105 @@ struct EngineManagerSheet: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .frame(minHeight: 180)
+                .frame(minHeight: 130, maxHeight: 170)
+            }
+
+            // System Health, Signatures & Cache Diagnostics
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("SYSTEM HEALTH & METALFX CHECK")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if hasInvalidSignatures {
+                            Button("Fix Wine Signatures") {
+                                Task {
+                                    isCheckingHealth = true
+                                    diagnostics = await state.runDiagnostics(fix: true)
+                                    isCheckingHealth = false
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(isCheckingHealth || state.isBusy)
+                        }
+                        Button("Clear Shader Cache") {
+                            Task {
+                                await state.clearShaderCache()
+                                diagnostics = await state.runDiagnostics()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isCheckingHealth || state.isBusy)
+
+                        Button(isCheckingHealth ? "Checking…" : "Re-Check") {
+                            Task {
+                                isCheckingHealth = true
+                                diagnostics = await state.runDiagnostics()
+                                isCheckingHealth = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isCheckingHealth)
+                    }
+
+                    if let d = diagnostics {
+                        HStack(spacing: 14) {
+                            Label(
+                                "\(d.hardware.chip) (\(d.hardware.gpu_cores) GPU · \(d.hardware.ram_gb) GB)",
+                                systemImage: "cpu"
+                            )
+                            Label(
+                                d.rosetta_installed ? "Rosetta 2 OK" : "Rosetta Missing",
+                                systemImage: d.rosetta_installed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                            )
+                            .foregroundStyle(d.rosetta_installed ? .green : .orange)
+                            Label(
+                                d.app_nap_guard_available ? "App Nap Guard Ready" : "App Nap Guard Inactive",
+                                systemImage: d.app_nap_guard_available ? "bolt.shield.fill" : "bolt.slash"
+                            )
+                            .foregroundStyle(d.app_nap_guard_available ? .green : .secondary)
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 14) {
+                            if d.runtimes.isEmpty {
+                                Label("No Wine Runtime Installed", systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Label(
+                                    hasInvalidSignatures
+                                        ? "Wine Loader Signature Invalid (MetalFX Degraded)"
+                                        : "Wine Loader Signatures Valid (MetalFX Ready)",
+                                    systemImage: hasInvalidSignatures ? "exclamationmark.shield.fill" : "checkmark.shield.fill"
+                                )
+                                .foregroundStyle(hasInvalidSignatures ? .orange : .green)
+                            }
+
+                            Label(
+                                "D3DMetal Cache: \(formatBytes(d.d3dmetal_shader_cache.size_bytes)) (\(d.d3dmetal_shader_cache.entries))",
+                                systemImage: "flame"
+                            )
+                            .foregroundStyle(.secondary)
+                        }
+                        .font(.caption)
+
+                        if let nap = d.recent_app_nap_throttle_events, let evict = d.recent_gpu_memory_eviction_events {
+                            Text("Last 30m macOS events — App Nap throttles: \(nap) · GPU memory evictions: \(evict)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle((nap > 0 || evict > 0) ? .orange : .secondary)
+                        }
+                    } else {
+                        Text(isCheckingHealth ? "Running macOS diagnostics…" : "Click Re-Check to inspect Wine signatures and caches.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(4)
             }
 
             HStack {
@@ -454,7 +587,12 @@ struct EngineManagerSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 600, height: 340)
+        .frame(width: 680, height: 470)
+        .task {
+            isCheckingHealth = true
+            diagnostics = await state.runDiagnostics()
+            isCheckingHealth = false
+        }
     }
 }
 
