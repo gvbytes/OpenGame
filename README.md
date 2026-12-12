@@ -57,9 +57,18 @@ Under the hood, OpenGame wires together several open-source and Apple translatio
   - **D3DMetal** (Direct3D 11/12 to Metal, with MetalFX support)
   - **DXVK / MoltenVK** (Direct3D 9/10/11 to Vulkan to Metal)
   - **WineD3D** (stock Wine OpenGL fallback)
-- **Automatic game profiling:** Inspects installed Windows executables and automatically picks the best graphics backend per game (for example, routing Unity DX11 titles to DXMT and DX12 titles to D3DMetal) while letting you override any setting per title.
-- **Zero-config store setup:** Automatically handles Apple Rosetta 2 detection, downloads the Wine runtime once, bridges macOS Core Fonts (`Arial`, `Tahoma`, `Verdana`, `Times New Roman`, and `FontSubstitutes`) so Chromium/DirectWrite UIs render cleanly, installs Visual C++ 2015-2022 runtimes, and patches embedded CEF web helpers so Steam and Epic don't freeze on black screens.
+- **Automatic game profiling & Anti-Cheat pre-flight (GUI + CLI):** Inspects installed Windows executables in `<5 ms` to pick recommended settings (D3DMetal, DXMT, DXVK), syncs cloud profile overrides (`sync-profiles`), and separates **Anti-Cheat status**, **Gameplay status** (unknown titles report `Untested`), and **Recommended settings**.
+- **Unified All Games Shelf (GUI + CLI `all-games`):** Lists installed Steam, Epic, and standalone bottle games with direct **Play**, **Settings**, **View Launch Log**, and (for Legendary-managed Epic titles) **Verify & Repair**, **Sync Cloud Saves**, and crash-safe **Move Game Folder**.
+- **Dynamic Engine & DXMT updates + Rollback + Apple GPTK `.dmg` import (GUI + CLI):** Stages and validates DXMT updates with automatic `wine.prev` backup & rollback (`update-dxmt`, `rollback-dxmt`), verifies download archive/checksum integrity, imports Apple's Game Porting Toolkit `.dmg` cleanly, re-signs Wine Mach-O loaders so MetalFX temporal upscaling engages, and suppresses macOS App Nap via a universal (`x86_64` + `arm64`) guard dylib.
+- **Verified Windows Redistributables Manager (GUI + CLI):** One-click Gaming Essentials bundle (VC++ 2015-2022, DirectX June 2010, Media/Cutscene Codecs, Core Fonts) plus `.NET 8 Desktop Runtime` — validates installer exit codes and confirms expected DLLs/runtimes exist before marking installed.
+- **Dynamic Apple Silicon Performance Auto-Tuner (Automatic + CLI `tune`):** Detects your M-series chip, GPU core count, and unified RAM to clamp Unreal Engine 4/5 Ultra defaults non-destructively before launch.
+- **Native Epic Games (`legendary`) CLI & GUI operations:**
+  - *In OpenGame.app & CLI:* launch, verify & repair (`epic-verify --repair`), sync cloud saves (`epic-sync-saves`), crash-safe move (`epic-move`).
+  - *CLI power tools:* authenticate (`epic-auth`), browse/install (`epic-list`, `epic-install`), import existing folders (`epic-import`), and uninstall (`epic-uninstall`).
+- **Zero-config store setup:** Automatically handles Apple Rosetta 2 detection, downloads the Wine runtime once, bridges macOS Core Fonts, installs Visual C++ 2015-2022 runtimes, and patches embedded CEF web helpers so Steam and Epic don't freeze on black screens.
 - **Native Windows icon & shortcut parsing:** Parses Windows `.lnk` shortcuts and extracts `RT_ICON` bitmaps directly from `.exe` PE headers so installed games appear in OpenGame with their real icons, and can be exported as standalone macOS `.app` wrappers.
+
+See [ROADMAP.md](ROADMAP.md) for the full v1.1–v2.0 feature roadmap.
 
 ## Installation
 
@@ -82,7 +91,7 @@ brew install --cask gvbytes/opengame/opengame
 ### Requirements
 - Apple Silicon Mac (M1 / M2 / M3 / M4 / M5)
 - macOS 14.0 (Sonoma) or newer
-- Python 3.9+ (included with macOS Command Line Tools or Homebrew)
+- No Homebrew or Xcode Command Line Tools required (`OpenGame.app` bundles a standalone `arm64` Python 3.12 runtime)
 
 ## Building from Source
 

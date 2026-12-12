@@ -891,7 +891,7 @@ class OpenGameCoreTests(unittest.TestCase):
         from opengame.catalog import install_store_into_bottle
         from opengame.launcher import open_bottle_shell
 
-        self.assertEqual(__version__, "1.0.1")
+        self.assertEqual(__version__, "1.1.0")
 
         # Bottle name with apostrophe must produce valid zsh syntax in open_bottle_shell
         self.manager.create_bottle("Baldur's Gate 3", initialize_wine=False)
@@ -1125,6 +1125,905 @@ class OpenGameCoreTests(unittest.TestCase):
             ]
         )
         self.assertEqual(rc, 0)
+
+    def test_phase1_cloud_profiles_and_anticheat_scanner(self) -> None:
+        from unittest import mock
+        from opengame.compat import (
+            anticheat_cache_path,
+            check_game_anticheat,
+            sync_anticheat_db,
+            sync_cloud_profiles,
+        )
+        from opengame.game_profiles import resolve_game_profile
+
+        # 1. Cloud profiles sync writes cloud_profiles.json & merges into resolve_game_profile
+        app_sup = self.tmp / "AppSupport"
+        cloud_payload = json.dumps(
+            {
+                "schema_version": 1,
+                "profiles": [
+                    {
+                        "title": "CloudSyncDemo",
+                        "exes": ["cloudsyncdemo.exe"],
+                        "graphics_backend": "d3dmetal",
+                        "enable_dlss": True,
+                        "notes": "From cloud profile",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        with mock.patch("opengame.compat._http_fetch_bytes", return_value=cloud_payload):
+            sync_res = sync_cloud_profiles(app_support_dir=app_sup)
+        self.assertTrue(sync_res["online"])
+        self.assertTrue(sync_res["updated"])
+        self.assertEqual(sync_res["profiles_count"], 1)
+
+        cfg = self.manager.create_bottle("CompatTest", initialize_wine=False)
+        bdir = self.bottles_root / "CompatTest"
+        demo_exe = bdir / "drive_c" / "Games" / "CloudSyncDemo" / "CloudSyncDemo.exe"
+        demo_exe.parent.mkdir(parents=True)
+        demo_exe.write_bytes(b"MZ" + b"\x00" * 64)
+        prof = resolve_game_profile(bdir, demo_exe, cfg, profiles_dir=app_sup / "profiles")
+        self.assertEqual(prof.matched_title, "CloudSyncDemo")
+        self.assertEqual(prof.effective_backend, GraphicsBackend.D3DMETAL)
+        self.assertTrue(prof.enable_dlss)
+
+        # 2. Built-in & static anti-cheat checks
+        val = check_game_anticheat("Valorant", title="Valorant")
+        self.assertEqual(val.status, "blocked")
+        self.assertIn("Riot Vanguard", val.anti_cheats)
+        self.assertIsNone(val.cloud_alternative)
+
+        fn = check_game_anticheat("Fortnite", title="Fortnite")
+        self.assertEqual(fn.status, "blocked")
+        self.assertEqual(fn.cloud_alternative, "GeForce NOW")
+
+        cs2 = check_game_anticheat("Counter-Strike 2", title="Counter-Strike 2")
+        self.assertEqual(cs2.status, "supported")
+        self.assertEqual(cs2.gameplay_status, "untested")
+        self.assertEqual(cs2.mac_rating, "Untested (AC Supported)")
+
+        er = check_game_anticheat("Elden Ring", title="Elden Ring")
+        self.assertEqual(er.status, "warning")
+        self.assertEqual(er.gameplay_status, "offline_only")
+
+        among_us = check_game_anticheat("Among Us", title="Among Us")
+        self.assertEqual(among_us.status, "clear")
+        self.assertEqual(among_us.gameplay_status, "verified")
+        self.assertEqual(among_us.mac_rating, "Verified")
+
+        # Unknown / made-up title MUST report Untested (never Playable!)
+        made_up = check_game_anticheat("TotallyFakeMadeUpGame9999", title="TotallyFakeMadeUpGame9999")
+        self.assertEqual(made_up.status, "clear")
+        self.assertEqual(made_up.gameplay_status, "untested")
+        self.assertEqual(made_up.mac_rating, "Untested")
+
+        # Static local folder scan catches BattlEye / EAC files on unknown game
+        unknown_dir = bdir / "drive_c" / "Program Files" / "MysteryShooter"
+        (unknown_dir / "BattlEye").mkdir(parents=True)
+        (unknown_dir / "BattlEye" / "BEService_x64.exe").write_bytes(b"MZ")
+        mystery_exe = unknown_dir / "MysteryShooter.exe"
+        mystery_exe.write_bytes(b"MZ" + b"\x00" * 64)
+        st_rep = check_game_anticheat(mystery_exe)
+        self.assertEqual(st_rep.status, "blocked")
+        self.assertIn("BattlEye", st_rep.anti_cheats)
+        self.assertEqual(st_rep.badge_label(), "AC BLOCKED")
+
+        # discover_bottle_apps propagates anti-cheat badge
+        apps = discover_bottle_apps(self.manager, "CompatTest")
+        mystery_apps = [a for a in apps if a.name == "MysteryShooter"]
+        self.assertEqual(len(mystery_apps), 1)
+        self.assertEqual(mystery_apps[0].anticheat_status, "blocked")
+        self.assertEqual(mystery_apps[0].anticheat_badge, "AC BLOCKED")
+
+        # 3. Community MacAnticheatData sync & lookup
+        ac_cache = self.tmp / "Cache"
+        ac_json = json.dumps(
+            [
+                {
+                    "name": "The Finals",
+                    "status": "Denied",
+                    "anticheats": ["Easy Anti-Cheat"],
+                    "storeIds": {"steam": "2073850"},
+                }
+            ]
+        ).encode("utf-8")
+        with mock.patch("opengame.compat._http_fetch_bytes", return_value=ac_json):
+            ac_sync = sync_anticheat_db(cache_dir=ac_cache)
+        self.assertTrue(ac_sync["online"])
+        self.assertEqual(ac_sync["entries_count"], 1)
+        self.assertTrue(anticheat_cache_path(ac_cache).is_file())
+        finals = check_game_anticheat("The Finals", title="The Finals", cache_dir=ac_cache)
+        self.assertEqual(finals.status, "blocked")
+        self.assertEqual(finals.source, "community_db")
+
+        # CLI anticheat-check exits cleanly
+        rc = main(
+            [
+                "--bottles-dir",
+                str(self.bottles_root),
+                "--runtimes-dir",
+                str(self.tmp / "Runtimes"),
+                "anticheat-check",
+                "Valorant",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+    def test_phase1_dynamic_engine_updater_and_dxmt_hotswap(self) -> None:
+        import tarfile
+        from unittest import mock
+        from opengame.runtime import inspect_runtime_dir, verify_downloaded_artifact
+        from opengame.updater import (
+            check_engine_updates,
+            rollback_dxmt_in_runtimes,
+            update_dxmt_in_runtimes,
+        )
+
+        # Seed existing live DXMT files to prove backup + rollback preserves them
+        live_unix = self.rt_root / "renderer" / "dxmt" / "wine" / "x86_64-unix"
+        live_win = self.rt_root / "renderer" / "dxmt" / "wine" / "x86_64-windows"
+        live_unix.mkdir(parents=True, exist_ok=True)
+        live_win.mkdir(parents=True, exist_ok=True)
+        (live_unix / "winemetal.so").write_bytes(b"OLD_DXMT_080")
+        (live_win / "d3d11.dll").write_bytes(b"OLD_D3D11_080")
+
+        # Create a real dummy DXMT v0.81 tarball
+        dxmt_src_dir = self.tmp / "dxmt_build" / "dxmt-v0.81"
+        (dxmt_src_dir / "x86_64-unix").mkdir(parents=True)
+        (dxmt_src_dir / "x86_64-windows").mkdir(parents=True)
+        (dxmt_src_dir / "x86_64-unix" / "winemetal.so").write_bytes(b"NEW_DXMT_081")
+        (dxmt_src_dir / "x86_64-windows" / "d3d11.dll").write_bytes(b"NEW_D3D11_081")
+        fake_tar = self.tmp / "dxmt-v0.81.tar.gz"
+        with tarfile.open(fake_tar, "w:gz") as tf:
+            tf.add(dxmt_src_dir, arcname="dxmt-v0.81")
+
+        # Download artifact validator rejects HTML-as-EXE and corrupt tar.gz, accepts real tar.gz
+        bad_exe = self.tmp / "fake_setup.exe"
+        bad_exe.write_bytes(b"<html>404 Not Found</html>" * 80)
+        self.assertFalse(verify_downloaded_artifact(bad_exe)[0])
+        bad_tar = self.tmp / "broken.tar.gz"
+        bad_tar.write_bytes(b"not-a-gzip-file" * 50)
+        self.assertFalse(verify_downloaded_artifact(bad_tar)[0])
+        self.assertTrue(verify_downloaded_artifact(fake_tar)[0])
+
+        fake_resolved = {
+            "online": True,
+            "errors": [],
+            "dxmt": {"version": "v0.81", "name": "dxmt-v0.81.tar.gz", "url": "https://example.invalid/dxmt-v0.81.tar.gz"},
+            "wine11": {"version": "WS12WineSikarugir11.0_1.tar.xz", "name": "WS12WineSikarugir11.0_1.tar.xz", "url": "https://example.invalid/w11"},
+            "cx24": {"version": "WS12WineCX24.0.7_7.tar.xz", "name": "WS12WineCX24.0.7_7.tar.xz", "url": "https://example.invalid/cx24"},
+            "template": {"version": "Template-1.0.30.tar.xz", "name": "Template-1.0.30.tar.xz", "url": "https://example.invalid/tpl"},
+        }
+
+        chk = check_engine_updates(runtimes_dir=self.tmp / "Runtimes", resolved_assets=fake_resolved)
+        self.assertTrue(chk["updates_available"])
+        self.assertTrue(chk["dxmt_update_available"])
+        self.assertEqual(chk["installed_dxmt"], "v0.80")
+        self.assertEqual(chk["latest_dxmt"], "v0.81")
+
+        # Invalid DXMT archive (missing DLLs) must fail cleanly & leave live v0.80 untouched!
+        bad_dxmt_dir = self.tmp / "bad_dxmt" / "dxmt-v0.82"
+        (bad_dxmt_dir / "x86_64-windows").mkdir(parents=True)
+        (bad_dxmt_dir / "x86_64-windows" / "unrelated.txt").write_text("oops", encoding="utf-8")
+        bad_dxmt_tar = self.tmp / "dxmt-v0.82.tar.gz"
+        with tarfile.open(bad_dxmt_tar, "w:gz") as tf:
+            tf.add(bad_dxmt_dir, arcname="dxmt-v0.82")
+        with (
+            mock.patch("opengame.updater.download_with_progress", return_value=bad_dxmt_tar),
+            self.assertRaises(Exception),
+        ):
+            update_dxmt_in_runtimes(
+                runtimes_dir=self.tmp / "Runtimes",
+                cache_dir=self.tmp / "Cache",
+                resolved_assets=fake_resolved,
+            )
+        self.assertEqual((live_unix / "winemetal.so").read_bytes(), b"OLD_DXMT_080")
+
+        with mock.patch("opengame.updater.download_with_progress", return_value=fake_tar):
+            upd = update_dxmt_in_runtimes(
+                runtimes_dir=self.tmp / "Runtimes",
+                cache_dir=self.tmp / "Cache",
+                resolved_assets=fake_resolved,
+            )
+        self.assertEqual(upd["dxmt_version"], "v0.81")
+        self.assertTrue(upd["rollback_available"])
+        self.assertEqual(upd["updated_runtimes"], ["opengame-wine-11.0"])
+        self.assertEqual(
+            (self.rt_root / "renderer/dxmt/wine/x86_64-unix/winemetal.so").read_bytes(),
+            b"NEW_DXMT_081",
+        )
+        self.assertEqual(
+            (self.rt_root / "renderer/dxmt/wine.prev/x86_64-unix/winemetal.so").read_bytes(),
+            b"OLD_DXMT_080",
+        )
+        rt_after = inspect_runtime_dir(self.rt_root)
+        assert rt_after is not None
+        self.assertEqual(rt_after.dxmt_version, "v0.81")
+
+        # After hot-update, DXMT reports up to date & rollback available
+        chk_after = check_engine_updates(runtimes_dir=self.tmp / "Runtimes", resolved_assets=fake_resolved)
+        self.assertFalse(chk_after["dxmt_update_available"])
+        self.assertTrue(chk_after["dxmt_rollback_available"])
+        self.assertEqual(chk_after["installed_dxmt"], "v0.81")
+
+        # Rollback restores v0.80 cleanly!
+        rb = rollback_dxmt_in_runtimes(runtimes_dir=self.tmp / "Runtimes")
+        self.assertEqual(rb["dxmt_version"], "v0.80")
+        self.assertEqual(
+            (self.rt_root / "renderer/dxmt/wine/x86_64-unix/winemetal.so").read_bytes(),
+            b"OLD_DXMT_080",
+        )
+
+    def test_phase1_redistributables_manager(self) -> None:
+        from unittest import mock
+        from opengame.bottle import BottleError
+        from opengame.redist import install_redist, list_bottle_redists
+
+        self.manager.create_bottle("RedistTest", initialize_wine=False)
+        bdir = self.bottles_root / "RedistTest"
+        (bdir / ".vcrun2022_installed").write_text("ok\n", encoding="utf-8")
+
+        items = list_bottle_redists(self.manager, "RedistTest")
+        by_id = {x["id"]: x for x in items}
+        self.assertTrue(by_id["vcrun2022"]["installed"])
+        self.assertFalse(by_id["dxjun2010"]["installed"])
+        self.assertFalse(by_id["gaming_essentials"]["installed"])
+
+        # Failure case 1: .NET 8 installer returns non-zero exit code -> MUST raise & NOT mark installed!
+        fake_dn = self.tmp / "windowsdesktop-runtime-8-win-x64.exe"
+        fake_dn.write_bytes(b"MZ" + b"\x00" * 200)
+        with (
+            mock.patch("opengame.redist.download_with_progress", return_value=fake_dn),
+            mock.patch("opengame.redist.run_in_bottle", return_value=1603),
+            self.assertRaises(BottleError),
+        ):
+            install_redist(self.manager, "RedistTest", "dotnet8", cache_dir=self.tmp / "Cache")
+        self.assertFalse({x["id"]: x for x in list_bottle_redists(self.manager, "RedistTest")}["dotnet8"]["installed"])
+
+        # Failure case 2: .NET 8 returns 0, but dotnet.exe was never created -> MUST raise & NOT mark installed!
+        with (
+            mock.patch("opengame.redist.download_with_progress", return_value=fake_dn),
+            mock.patch("opengame.redist.run_in_bottle", return_value=0),
+            self.assertRaises(BottleError),
+        ):
+            install_redist(self.manager, "RedistTest", "dotnet8", cache_dir=self.tmp / "Cache")
+        self.assertFalse({x["id"]: x for x in list_bottle_redists(self.manager, "RedistTest")}["dotnet8"]["installed"])
+
+        # Failure case 3: regedit returns 1 on media_codecs -> MUST raise!
+        with (
+            mock.patch("opengame.redist.subprocess.run", return_value=type("R", (), {"returncode": 1})()),
+            self.assertRaises(BottleError),
+        ):
+            install_redist(self.manager, "RedistTest", "media_codecs")
+
+        # Success case: media_codecs & corefonts with real font file bridged
+        def fake_bridge_fonts(target_bdir):
+            fdir = target_bdir / "drive_c" / "windows" / "Fonts"
+            fdir.mkdir(parents=True, exist_ok=True)
+            (fdir / "Arial.ttf").write_bytes(b"TTF")
+            return 1
+
+        with (
+            mock.patch("opengame.redist.subprocess.run", return_value=type("R", (), {"returncode": 0})()),
+            mock.patch.object(self.manager, "bridge_macos_fonts", side_effect=fake_bridge_fonts),
+            mock.patch.object(self.manager, "apply_bottle_registry"),
+        ):
+            res_media = install_redist(self.manager, "RedistTest", "media_codecs")
+            self.assertEqual(res_media["status"], "installed")
+            res_fonts = install_redist(self.manager, "RedistTest", "corefonts")
+            self.assertEqual(res_fonts["status"], "installed")
+
+        # Install dxjun2010 (mocked download + extraction + DXSETUP creating d3dx9_43.dll)
+        fake_dx = self.tmp / "directx_Jun2010_redist.exe"
+        fake_dx.write_bytes(b"MZ" + b"\x00" * 200)
+
+        def fake_run_in_bottle(mgr, bname, target, args=None, wait=False):
+            if str(target) == str(fake_dx):
+                (bdir / "drive_c" / "dx2010_tmp" / "DXSETUP.exe").write_bytes(b"MZ")
+            elif str(target).endswith("DXSETUP.exe"):
+                sys32 = bdir / "drive_c" / "windows" / "system32"
+                sys32.mkdir(parents=True, exist_ok=True)
+                (sys32 / "d3dx9_43.dll").write_bytes(b"MZ")
+            return 0
+
+        with (
+            mock.patch("opengame.redist.download_with_progress", return_value=fake_dx),
+            mock.patch("opengame.redist.run_in_bottle", side_effect=fake_run_in_bottle),
+        ):
+            res_dx = install_redist(self.manager, "RedistTest", "dxjun2010", cache_dir=self.tmp / "Cache")
+        self.assertEqual(res_dx["status"], "installed")
+        self.assertTrue(res_dx["verified"])
+
+        # Now all 4 bundle members are installed → gaming_essentials reports installed=True
+        after = {x["id"]: x for x in list_bottle_redists(self.manager, "RedistTest")}
+        self.assertTrue(after["dxjun2010"]["installed"])
+        self.assertTrue(after["media_codecs"]["installed"])
+        self.assertTrue(after["corefonts"]["installed"])
+        self.assertTrue(after["gaming_essentials"]["installed"])
+
+        # CLI redists returns 0
+        rc = main(
+            [
+                "--bottles-dir",
+                str(self.bottles_root),
+                "--runtimes-dir",
+                str(self.tmp / "Runtimes"),
+                "redists",
+                "RedistTest",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+    def test_phase1_epic_cloud_saves_verify_uninstall_import_move(self) -> None:
+        from unittest import mock
+        from opengame.epic import (
+            epic_import_game,
+            epic_list_games,
+            epic_move_game,
+            epic_sync_saves,
+            epic_uninstall_game,
+            epic_verify_game,
+        )
+
+        self.manager.create_bottle("EpicGames", initialize_wine=False)
+        fake_lbin = self.tmp / "legendary"
+        fake_lbin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_lbin.chmod(0o755)
+
+        # 1. epic_list_games enriches with anti-cheat + cloud save flags
+        avail_payload = json.dumps(
+            [
+                {
+                    "app_name": "Fortnite",
+                    "app_title": "Fortnite",
+                    "app_version": "30.0",
+                    "metadata": {"namespace": "fn", "customAttributes": {"CloudSaveFolder": {"value": "{AppData}/FN"}}},
+                },
+                {
+                    "app_name": "HogwartsApp",
+                    "app_title": "Hogwarts Legacy",
+                    "app_version": "1.0",
+                    "metadata": {"namespace": "hl", "customAttributes": {"CloudSaveFolder": {"value": "{AppData}/HL"}}},
+                },
+            ]
+        )
+        inst_payload = json.dumps(
+            [{"app_name": "HogwartsApp", "install_path": "/tmp/HL", "install_size": 50 * 1024 * 1024}]
+        )
+
+        def fake_run_leg(args, check=True):
+            if args[0] == "list":
+                return type("R", (), {"returncode": 0, "stdout": avail_payload, "stderr": ""})()
+            if args[0] == "list-installed":
+                return type("R", (), {"returncode": 0, "stdout": inst_payload, "stderr": ""})()
+            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+        with (
+            mock.patch("opengame.epic.epic_status", return_value={"authenticated": True}),
+            mock.patch("opengame.epic._run_legendary", side_effect=fake_run_leg),
+        ):
+            games = epic_list_games()
+        by_app = {g["app_name"]: g for g in games}
+        self.assertEqual(by_app["Fortnite"]["anticheat_status"], "blocked")
+        self.assertEqual(by_app["Fortnite"]["cloud_alternative"], "GeForce NOW")
+        self.assertTrue(by_app["HogwartsApp"]["supports_cloud_saves"])
+        self.assertEqual(by_app["HogwartsApp"]["anticheat_status"], "clear")
+
+        # 2. epic_sync_saves passes --skip-download / --skip-upload + WINEPREFIX
+        seen_cmds: list[list[str]] = []
+
+        def fake_sub_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            self.assertEqual(kwargs["env"]["WINEPREFIX"], str(self.bottles_root / "EpicGames"))
+            return type("R", (), {"returncode": 0, "stdout": "INFO: Uploading local savegame...\n", "stderr": ""})()
+
+        with (
+            mock.patch("opengame.epic.ensure_legendary", return_value=fake_lbin),
+            mock.patch("opengame.epic.subprocess.run", side_effect=fake_sub_run),
+        ):
+            sres = epic_sync_saves(self.manager, "HogwartsApp", direction="upload")
+        self.assertEqual(sres["status"], "uploaded")
+        self.assertTrue(sres["transferred"])
+        self.assertFalse(sres["skipped"])
+        self.assertIn("--skip-download", seen_cmds[0])
+
+        # 3. epic_verify_game MUST fail closed when Legendary exits 0 with corrupted/missing files!
+        class _FakeProc:
+            def __init__(self, lines, rc):
+                self.stdout = iter(lines)
+                self._rc = rc
+
+            def wait(self):
+                return self._rc
+
+        # 3a: Verify-only returns verified=False even when Legendary exits 0 (real upstream behavior!)
+        with (
+            mock.patch("opengame.epic.ensure_legendary", return_value=fake_lbin),
+            mock.patch(
+                "opengame.epic.subprocess.Popen",
+                return_value=_FakeProc(
+                    [
+                        "Verification progress: 1/3 (50.0%)\n",
+                        'ERROR: File does not match hash: "pak0.pak"\n',
+                        'ERROR: File is missing: "pak1.pak"\n',
+                        "ERROR: Verification failed, 1 file(s) corrupted, 1 file(s) are missing.\n",
+                    ],
+                    0,  # Legendary exits 0 on verify failure!
+                ),
+            ),
+        ):
+            v_fail = epic_verify_game("HogwartsApp", repair=False)
+        self.assertFalse(v_fail["verified"])
+        self.assertEqual(v_fail["corrupted_files"], 1)
+        self.assertEqual(v_fail["missing_files"], 1)
+
+        # 3b: Verify + repair runs verify -> repair -> post-repair verify!
+        popen_calls: list[list[str]] = []
+        verify_idx = 0
+
+        def fake_popen(cmd, **kwargs):
+            nonlocal verify_idx
+            popen_calls.append(cmd)
+            if cmd[1] == "verify-game":
+                verify_idx += 1
+                if verify_idx == 1:
+                    return _FakeProc(
+                        [
+                            "Verification progress: 50.0%\n",
+                            "ERROR: Verification failed, 0 file(s) corrupted, 1 file(s) are missing.\n",
+                        ],
+                        0,
+                    )
+                return _FakeProc(
+                    [
+                        "Verification progress: 100.0%\n",
+                        "INFO: Verification finished successfully.\n",
+                    ],
+                    0,
+                )
+            return _FakeProc(["Progress: 100.0%\n", "Repair complete\n"], 0)
+
+        with (
+            mock.patch("opengame.epic.ensure_legendary", return_value=fake_lbin),
+            mock.patch("opengame.epic.subprocess.Popen", side_effect=fake_popen),
+        ):
+            vres = epic_verify_game("HogwartsApp", repair=True)
+        self.assertTrue(vres["verified"])
+        self.assertTrue(vres["repaired"])
+        self.assertEqual([c[1] for c in popen_calls], ["verify-game", "repair", "verify-game"])
+
+        # 4. epic_import_game verifies manifest registration & rejects error logs even on rc=0
+        from opengame.bottle import BottleError
+
+        existing_dir = self.tmp / "ExistingGame"
+        existing_dir.mkdir()
+        imp_manifest = self.tmp / "imp_installed.json"
+        imp_manifest.write_text("{}", encoding="utf-8")
+
+        with (
+            mock.patch(
+                "opengame.epic._run_legendary",
+                return_value=type("R", (), {"returncode": 0, "stdout": "", "stderr": "ERROR: cannot import"})(),
+            ),
+            self.assertRaises(BottleError),
+        ):
+            epic_import_game("HogwartsApp", existing_dir, installed_json_path=imp_manifest)
+
+        def fake_import_ok(args, check=True):
+            if args[0] == "import":
+                imp_manifest.write_text(json.dumps({"HogwartsApp": {"install_path": str(existing_dir)}}), encoding="utf-8")
+            return type("R", (), {"returncode": 0, "stdout": "Imported successfully", "stderr": ""})()
+
+        with mock.patch("opengame.epic._run_legendary", side_effect=fake_import_ok):
+            imp = epic_import_game("HogwartsApp", existing_dir, installed_json_path=imp_manifest)
+            self.assertTrue(imp["imported"])
+            un = epic_uninstall_game("HogwartsApp", keep_files=True)
+            self.assertTrue(un["uninstalled"])
+            self.assertTrue(un["keep_files"])
+
+        # 5. epic_move_game crash-safe cross-volume copy-verify-switch + failure recovery
+        src_game = self.tmp / "OldDrive" / "CoolGame"
+        src_game.mkdir(parents=True)
+        (src_game / "game.pak").write_bytes(b"DATA" * 100)
+        inst_json = self.tmp / "installed.json"
+        inst_json.write_text(
+            json.dumps({"CoolApp": {"install_path": str(src_game), "executable": "Cool.exe"}}),
+            encoding="utf-8",
+        )
+        new_drive = self.tmp / "ExternalSSD"
+
+        # Simulated interruption during copytree leaves original untouched and cleans staging
+        with (
+            mock.patch("opengame.epic.shutil.copytree", side_effect=OSError("disk unplugged")),
+            self.assertRaises(OSError),
+        ):
+            epic_move_game("CoolApp", new_drive, installed_json_path=inst_json, force_copy_mode=True)
+        self.assertTrue((src_game / "game.pak").is_file())
+        self.assertEqual(json.loads(inst_json.read_text(encoding="utf-8"))["CoolApp"]["install_path"], str(src_game))
+
+        # Full cross-volume copy-verify-switch succeeds cleanly
+        mres = epic_move_game("CoolApp", new_drive, installed_json_path=inst_json, force_copy_mode=True)
+        self.assertTrue(mres["moved"])
+        self.assertEqual(mres["strategy"], "copy_verify_switch")
+        self.assertEqual(mres["verified_files"], 1)
+        self.assertFalse(src_game.exists())
+        self.assertTrue((new_drive / "CoolGame" / "game.pak").is_file())
+        updated_manifest = json.loads(inst_json.read_text(encoding="utf-8"))
+        self.assertEqual(updated_manifest["CoolApp"]["install_path"], str((new_drive / "CoolGame").resolve()))
+
+        # CLI all-games returns 0
+        rc_all = main(
+            [
+                "--bottles-dir",
+                str(self.bottles_root),
+                "--runtimes-dir",
+                str(self.tmp / "Runtimes"),
+                "all-games",
+            ]
+        )
+        self.assertEqual(rc_all, 0)
+
+    def test_rc_audit_all_5_repro_defects(self) -> None:
+        """Exact regression tests for every defect reproduced in the v1.1.0 RC audit."""
+        import io
+        import shutil
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        from opengame.bottle import BottleError
+        from opengame.epic import (
+            epic_import_game,
+            epic_list_games,
+            epic_move_game,
+            epic_sync_saves,
+            recover_epic_move_journals,
+        )
+        from opengame.redist import install_redist, list_bottle_redists
+        from opengame.runtime import inspect_runtime_dir
+
+        # --- Defect 1: .NET 8 Desktop rejects host-only dotnet.exe AND handles Wine 194 (3010 % 256) safely ---
+        self.manager.create_bottle("DotNetAudit", initialize_wine=False)
+        bdir_dn = self.bottles_root / "DotNetAudit"
+        fake_dn = self.tmp / "dotnet8_setup.exe"
+        fake_dn.write_bytes(b"MZ" + b"\x00" * 200)
+        dotnet_root = bdir_dn / "drive_c" / "Program Files" / "dotnet"
+        dotnet_root.mkdir(parents=True)
+        (dotnet_root / "dotnet.exe").write_bytes(b"MZ")
+
+        # 1a. Host-only dotnet.exe (no shared/Microsoft.WindowsDesktop.App/8.*) with rc=0 MUST fail!
+        with (
+            mock.patch("opengame.redist.download_with_progress", return_value=fake_dn),
+            mock.patch("opengame.redist.run_in_bottle", return_value=0),
+            self.assertRaises(BottleError),
+        ):
+            install_redist(self.manager, "DotNetAudit", "dotnet8", cache_dir=self.tmp / "Cache")
+        self.assertFalse({x["id"]: x for x in list_bottle_redists(self.manager, "DotNetAudit")}["dotnet8"]["installed"])
+
+        # 1b. Wine rc=194 (3010 & 0xFF) WITHOUT shared desktop runtime MUST STILL fail (no blind 194 pass!)
+        with (
+            mock.patch("opengame.redist.download_with_progress", return_value=fake_dn),
+            mock.patch("opengame.redist.run_in_bottle", return_value=194),
+            self.assertRaises(BottleError),
+        ):
+            install_redist(self.manager, "DotNetAudit", "dotnet8", cache_dir=self.tmp / "Cache")
+
+        # 1c. Wine rc=194 WITH real Microsoft.WindowsDesktop.App/8.0.34 payload MUST succeed!
+        def fake_dotnet_install_194(mgr, bname, target, args=None, wait=False):
+            v8 = dotnet_root / "shared" / "Microsoft.WindowsDesktop.App" / "8.0.34"
+            v8.mkdir(parents=True, exist_ok=True)
+            (v8 / "PresentationFramework.dll").write_bytes(b"MZ")
+            return 194
+
+        with (
+            mock.patch("opengame.redist.download_with_progress", return_value=fake_dn),
+            mock.patch("opengame.redist.run_in_bottle", side_effect=fake_dotnet_install_194),
+        ):
+            ok_dn = install_redist(self.manager, "DotNetAudit", "dotnet8", cache_dir=self.tmp / "Cache")
+        self.assertTrue(ok_dn["verified"])
+        self.assertTrue({x["id"]: x for x in list_bottle_redists(self.manager, "DotNetAudit")}["dotnet8"]["installed"])
+
+        # --- Defect 2: All Games Demo vs Demo2 sibling path collision + manifest-only Fortnite AC lookup ---
+        self.manager.create_bottle("SiblingTest", initialize_wine=False)
+        sb = self.bottles_root / "SiblingTest"
+        demo_dir = sb / "drive_c" / "Program Files" / "Demo"
+        demo2_dir = sb / "drive_c" / "Program Files" / "Demo2"
+        demo_dir.mkdir(parents=True)
+        demo2_dir.mkdir(parents=True)
+        (demo_dir / "Demo.exe").write_bytes(b"MZ" + b"\x00" * 64)
+        (demo2_dir / "Demo2.exe").write_bytes(b"MZ" + b"\x00" * 64)
+
+        leg_manifest = self.tmp / "legendary_siblings" / "installed.json"
+        leg_manifest.parent.mkdir(parents=True)
+        leg_manifest.write_text(
+            json.dumps(
+                {
+                    "DemoEpicID": {
+                        "title": "Demo",
+                        "install_path": str(demo_dir),
+                        "executable": "Demo.exe",
+                    },
+                    "Fortnite": {
+                        "title": "Fortnite",
+                        "install_path": str(self.tmp / "ExternalDrive" / "Fortnite"),
+                        "executable": "FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        buf = io.StringIO()
+        with (
+            mock.patch("opengame.epic._legendary_installed_json_path", return_value=leg_manifest),
+            redirect_stdout(buf),
+        ):
+            rc = main(
+                [
+                    "--bottles-dir",
+                    str(self.bottles_root),
+                    "--runtimes-dir",
+                    str(self.tmp / "Runtimes"),
+                    "all-games",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        rows = json.loads(buf.getvalue())
+        by_name = {r["name"]: r for r in rows}
+        self.assertEqual(by_name["Demo"]["epic_app_name"], "DemoEpicID")
+        self.assertEqual(by_name["Demo"]["source"], "epic")
+        self.assertIsNone(by_name["Demo2"]["epic_app_name"])
+        self.assertEqual(by_name["Demo2"]["source"], "bottle")
+        self.assertEqual(by_name["Fortnite"]["anticheat_status"], "blocked")
+        self.assertEqual(by_name["Fortnite"]["anticheat_badge"], "AC BLOCKED")
+
+        # --- Defect 3a: Interrupted same-volume Epic move auto-recovers on retry & startup ---
+        moved_dest = self.tmp / "MovedDest" / "InterruptedGame"
+        moved_dest.mkdir(parents=True)
+        (moved_dest / "data.bin").write_bytes(b"OK")
+        absent_old = self.tmp / "MovedSrc" / "InterruptedGame"
+        mov_manifest = self.tmp / "leg_recover" / "installed.json"
+        mov_manifest.parent.mkdir(parents=True)
+        mov_manifest.write_text(
+            json.dumps({"IntApp": {"install_path": str(absent_old), "executable": "Game.exe"}}),
+            encoding="utf-8",
+        )
+        journal = mov_manifest.with_name(".move_journal_IntApp.json")
+        journal.write_text(
+            json.dumps(
+                {
+                    "app_name": "IntApp",
+                    "old_path": str(absent_old),
+                    "new_path": str(moved_dest),
+                    "stage": "renaming",
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Retrying move (or calling recover_epic_move_journals) repairs manifest automatically!
+        retry_res = epic_move_game("IntApp", moved_dest.parent, installed_json_path=mov_manifest)
+        self.assertTrue(retry_res["recovered"])
+        self.assertFalse(journal.exists())
+        self.assertEqual(
+            json.loads(mov_manifest.read_text(encoding="utf-8"))["IntApp"]["install_path"],
+            str(moved_dest),
+        )
+        self.assertEqual(recover_epic_move_journals(installed_json_path=mov_manifest), [])
+
+        # --- Defect 3b: Interrupted DXMT swap (live `wine/` missing, `wine.prev/` present) heals on inspect ---
+        dxmt_base = self.rt_root / "renderer" / "dxmt"
+        live_wine = dxmt_base / "wine"
+        prev_wine = dxmt_base / "wine.prev"
+        if live_wine.exists():
+            shutil.rmtree(live_wine)
+        if prev_wine.exists():
+            shutil.rmtree(prev_wine)
+        (prev_wine / "x86_64-windows").mkdir(parents=True)
+        (prev_wine / "x86_64-unix").mkdir(parents=True)
+        (prev_wine / "x86_64-windows" / "d3d11.dll").write_bytes(b"BACKUP_D3D11")
+        (prev_wine / "x86_64-unix" / "winemetal.so").write_bytes(b"BACKUP_SO")
+        self.assertFalse(live_wine.exists())
+
+        healed_rt = inspect_runtime_dir(self.rt_root)
+        assert healed_rt is not None
+        self.assertIsNotNone(healed_rt.dxmt_wine_dir)
+        self.assertTrue((live_wine / "x86_64-windows" / "d3d11.dll").is_file())
+        self.assertEqual((live_wine / "x86_64-windows" / "d3d11.dll").read_bytes(), b"BACKUP_D3D11")
+
+        # --- Defect 4: Cloud saves skip does NOT report "synced" ---
+        fake_lbin = self.tmp / "legendary_stub"
+        fake_lbin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_lbin.chmod(0o755)
+        with (
+            mock.patch("opengame.epic.ensure_legendary", return_value=fake_lbin),
+            mock.patch(
+                "opengame.epic.subprocess.run",
+                return_value=type(
+                    "R",
+                    (),
+                    {
+                        "returncode": 0,
+                        "stdout": "INFO: Save path for this title has not been set, skipping due to --yes\n",
+                        "stderr": "",
+                    },
+                )(),
+            ),
+        ):
+            skip_res = epic_sync_saves(self.manager, "DemoEpicID", bottle_name="SiblingTest")
+        self.assertEqual(skip_res["status"], "needs_save_path")
+        self.assertTrue(skip_res["skipped"])
+        self.assertFalse(skip_res["transferred"])
+
+        # --- Defect 5: Epic import fails when installed.json is absent + passes --platform Windows ---
+        missing_manifest = self.tmp / "never_created" / "installed.json"
+        import_src = self.tmp / "ImportFolder"
+        import_src.mkdir()
+        captured_leg_args: list[list[str]] = []
+
+        def fake_leg_capture(args, check=True):
+            captured_leg_args.append(list(args))
+            return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+        with (
+            mock.patch("opengame.epic._run_legendary", side_effect=fake_leg_capture),
+            self.assertRaises(BottleError),
+        ):
+            epic_import_game("GhostApp", import_src, installed_json_path=missing_manifest)
+        self.assertIn("--platform", captured_leg_args[-1])
+        self.assertIn("Windows", captured_leg_args[-1])
+
+        # Verify epic_list_games passes --platform Windows too
+        captured_leg_args.clear()
+        with (
+            mock.patch("opengame.epic.epic_status", return_value={"authenticated": True}),
+            mock.patch(
+                "opengame.epic._run_legendary",
+                side_effect=lambda args, check=True: (
+                    captured_leg_args.append(list(args))
+                    or type("R", (), {"returncode": 0, "stdout": "[]", "stderr": ""})()
+                ),
+            ),
+        ):
+            epic_list_games()
+        self.assertIn("--platform", captured_leg_args[0])
+        self.assertIn("Windows", captured_leg_args[0])
+
+    def test_rc3_concurrent_recovery_does_not_disrupt_active_move_or_dxmt_swap(self) -> None:
+        """Overlapping All Games refresh / DXMT recovery MUST NOT delete active staging dirs."""
+        import io
+        import shutil
+        import tarfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        from opengame.bottle import BottleError
+        from opengame.epic import epic_move_game, recover_epic_move_journals
+        from opengame.runtime import RuntimeErrorOpenGame, inspect_runtime_dir
+        from opengame.updater import (
+            _validate_dxmt_payload,
+            recover_dxmt_swap,
+            rollback_dxmt_in_runtimes,
+            update_dxmt_in_runtimes,
+        )
+
+        # --- 1. Active Epic move + concurrent All Games refresh right before verification ---
+        src_game = self.tmp / "ActiveSrc" / "LiveGame"
+        src_game.mkdir(parents=True)
+        (src_game / "game.pak").write_bytes(b"PAYLOAD" * 200)
+        inst_json = self.tmp / "concurrent_leg" / "installed.json"
+        inst_json.parent.mkdir(parents=True)
+        inst_json.write_text(
+            json.dumps({"LiveApp": {"title": "LiveGame", "install_path": str(src_game), "executable": "Live.exe"}}),
+            encoding="utf-8",
+        )
+        dst_parent = self.tmp / "ActiveDst"
+
+        real_copytree = shutil.copytree
+        concurrent_checks: list[object] = []
+
+        def copytree_then_overlap(src, dst, **kwargs):
+            res = real_copytree(src, dst, **kwargs)
+            # Trigger recovery AND full CLI all-games refresh while move holds its lock!
+            rec = recover_epic_move_journals(installed_json_path=inst_json)
+            concurrent_checks.append(("recover_during_move", rec))
+            buf = io.StringIO()
+            with (
+                mock.patch("opengame.epic._legendary_installed_json_path", return_value=inst_json),
+                redirect_stdout(buf),
+            ):
+                rc = main(
+                    [
+                        "--bottles-dir",
+                        str(self.bottles_root),
+                        "--runtimes-dir",
+                        str(self.tmp / "Runtimes"),
+                        "all-games",
+                    ]
+                )
+            concurrent_checks.append(("all_games_rc", rc))
+            # A second concurrent move must be rejected cleanly rather than racing
+            try:
+                epic_move_game("LiveApp", dst_parent, installed_json_path=inst_json)
+                concurrent_checks.append(("second_move", "UNEXPECTED_SUCCESS"))
+            except BottleError:
+                concurrent_checks.append(("second_move", "BLOCKED_BY_LOCK"))
+            # Staging folder MUST still exist untouched!
+            self.assertTrue(Path(dst).is_dir())
+            return res
+
+        with mock.patch("opengame.epic.shutil.copytree", side_effect=copytree_then_overlap):
+            mres = epic_move_game("LiveApp", dst_parent, installed_json_path=inst_json, force_copy_mode=True)
+
+        self.assertTrue(mres["moved"])
+        self.assertEqual(mres["verified_files"], 1)
+        self.assertIn(("recover_during_move", []), concurrent_checks)
+        self.assertIn(("all_games_rc", 0), concurrent_checks)
+        self.assertIn(("second_move", "BLOCKED_BY_LOCK"), concurrent_checks)
+        self.assertTrue((dst_parent / "LiveGame" / "game.pak").is_file())
+        self.assertFalse(src_game.exists())
+
+        # --- 2. Active DXMT update + concurrent recover_dxmt_swap right after wine.new is staged ---
+        live_unix = self.rt_root / "renderer" / "dxmt" / "wine" / "x86_64-unix"
+        live_win = self.rt_root / "renderer" / "dxmt" / "wine" / "x86_64-windows"
+        live_unix.mkdir(parents=True, exist_ok=True)
+        live_win.mkdir(parents=True, exist_ok=True)
+        (live_unix / "winemetal.so").write_bytes(b"LIVE_080")
+        (live_win / "d3d11.dll").write_bytes(b"LIVE_080_DLL")
+
+        dxmt_src = self.tmp / "dxmt_conc" / "dxmt-v0.81"
+        (dxmt_src / "x86_64-unix").mkdir(parents=True)
+        (dxmt_src / "x86_64-windows").mkdir(parents=True)
+        (dxmt_src / "x86_64-unix" / "winemetal.so").write_bytes(b"LIVE_081")
+        (dxmt_src / "x86_64-windows" / "d3d11.dll").write_bytes(b"LIVE_081_DLL")
+        dxmt_tar = self.tmp / "dxmt-conc-v0.81.tar.gz"
+        with tarfile.open(dxmt_tar, "w:gz") as tf:
+            tf.add(dxmt_src, arcname="dxmt-v0.81")
+
+        fake_resolved = {
+            "online": True,
+            "errors": [],
+            "dxmt": {"version": "v0.81", "name": "dxmt-conc-v0.81.tar.gz", "url": "https://example.invalid/dxmt"},
+            "wine11": {"version": "WS12WineSikarugir11.0_1.tar.xz", "name": "WS12WineSikarugir11.0_1.tar.xz", "url": "https://example.invalid/w11"},
+            "cx24": {"version": "WS12WineCX24.0.7_7.tar.xz", "name": "WS12WineCX24.0.7_7.tar.xz", "url": "https://example.invalid/cx24"},
+            "template": {"version": "Template-1.0.30.tar.xz", "name": "Template-1.0.30.tar.xz", "url": "https://example.invalid/tpl"},
+        }
+
+        dxmt_overlap_events: list[object] = []
+
+        def validate_then_overlap(pdir: Path) -> None:
+            _validate_dxmt_payload(pdir)
+            if pdir.name == "wine.new":
+                # Trigger recovery & runtime inspection right after wine.new is staged & validated!
+                rec = recover_dxmt_swap(self.rt_root)
+                dxmt_overlap_events.append(("recover_during_swap", rec))
+                insp = inspect_runtime_dir(self.rt_root)
+                dxmt_overlap_events.append(("inspect_during_swap", insp is not None))
+                # Concurrent rollback must be rejected cleanly by lock
+                try:
+                    rollback_dxmt_in_runtimes(runtimes_dir=self.tmp / "Runtimes")
+                    dxmt_overlap_events.append(("concurrent_rollback", "UNEXPECTED"))
+                except RuntimeErrorOpenGame:
+                    dxmt_overlap_events.append(("concurrent_rollback", "BLOCKED_BY_LOCK"))
+                # wine.new MUST still exist intact!
+                self.assertTrue(pdir.is_dir())
+
+        with (
+            mock.patch("opengame.updater.download_with_progress", return_value=dxmt_tar),
+            mock.patch("opengame.updater._validate_dxmt_payload", side_effect=validate_then_overlap),
+        ):
+            ures = update_dxmt_in_runtimes(
+                runtimes_dir=self.tmp / "Runtimes",
+                cache_dir=self.tmp / "Cache",
+                resolved_assets=fake_resolved,
+            )
+
+        self.assertEqual(ures["dxmt_version"], "v0.81")
+        self.assertIn(("recover_during_swap", None), dxmt_overlap_events)
+        self.assertIn(("inspect_during_swap", True), dxmt_overlap_events)
+        self.assertIn(("concurrent_rollback", "BLOCKED_BY_LOCK"), dxmt_overlap_events)
+        self.assertEqual((live_unix / "winemetal.so").read_bytes(), b"LIVE_081")
+        self.assertEqual((self.rt_root / "renderer/dxmt/wine.prev/x86_64-unix/winemetal.so").read_bytes(), b"LIVE_080")
 
 
 if __name__ == "__main__":

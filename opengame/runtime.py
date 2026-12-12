@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import plistlib
@@ -11,6 +12,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -22,24 +24,28 @@ ENGINE_CX24_URL = (
     "v1.0/WS12WineCX24.0.7_7.tar.xz"
 )
 ENGINE_CX24_ARCHIVE = "WS12WineCX24.0.7_7.tar.xz"
+ENGINE_CX24_SHA256 = "203f9e9fd6c2cc77e6525d798a434ced326145db34a356355e05659d3445fd1c"
 
 ENGINE_WINE11_URL = (
     "https://github.com/Sikarugir-App/Engines/releases/download/"
     "v1.0/WS12WineSikarugir11.0_1.tar.xz"
 )
 ENGINE_WINE11_ARCHIVE = "WS12WineSikarugir11.0_1.tar.xz"
+ENGINE_WINE11_SHA256 = "67e29fb3d74f363af39c69ba11f9b13a79812c5db07cf4748672658e4a200a0e"
 
 TEMPLATE_URL = (
     "https://github.com/Sikarugir-App/Template/releases/download/"
-    "v1.0/Template-1.0.27.tar.xz"
+    "v1.0/Template-1.0.30.tar.xz"
 )
-TEMPLATE_ARCHIVE = "Template-1.0.27.tar.xz"
+TEMPLATE_ARCHIVE = "Template-1.0.30.tar.xz"
+TEMPLATE_SHA256 = "addfb59e7eebf19a8a5cd119f968c73c6ab81ef0b3f6b47d4ebc74383e920eca"
 
 DXMT_URL = (
     "https://github.com/3Shain/dxmt/releases/download/"
     "v0.80/dxmt-v0.80-builtin.tar.gz"
 )
 DXMT_ARCHIVE = "dxmt-v0.80-builtin.tar.gz"
+DXMT_SHA256 = "8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d"
 
 OPENGAME_CX24_NAME = "opengame-winecx-24.0.7"
 OPENGAME_WINE11_NAME = "opengame-wine-11.0"
@@ -467,6 +473,86 @@ def default_cache_dir() -> Path:
     return Path.home() / "Library" / "Caches" / "OpenGame"
 
 
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(512 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_downloaded_artifact(
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[bool, str]:
+    """Verify integrity of a downloaded/cached archive or executable (not just file size)."""
+    if not path.is_file() or path.stat().st_size <= 128:
+        return False, "file missing or empty"
+
+    if expected_sha256:
+        actual = file_sha256(path)
+        if actual.lower() != expected_sha256.strip().lower():
+            return False, f"SHA-256 mismatch (expected {expected_sha256[:12]}…, got {actual[:12]}…)"
+
+    # Also verify cached sidecar SHA-256 if one was recorded when downloaded
+    sha_sidecar = path.with_name(path.name + ".sha256")
+    if sha_sidecar.is_file() and not expected_sha256:
+        try:
+            recorded = sha_sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+            if len(recorded) == 64:
+                actual = file_sha256(path)
+                if actual != recorded:
+                    return False, "cached file failed recorded SHA-256 check"
+        except OSError:
+            pass
+
+    low = path.name.lower()
+    if low.endswith(".exe"):
+        try:
+            with path.open("rb") as fh:
+                if fh.read(2) != b"MZ":
+                    return False, "executable missing MZ PE header (possibly HTML error page)"
+        except OSError as exc:
+            return False, str(exc)
+    elif low.endswith(".msi"):
+        try:
+            with path.open("rb") as fh:
+                if fh.read(4) != b"\xd0\xcf\x11\xe0":
+                    return False, "MSI missing OLE compound file header"
+        except OSError as exc:
+            return False, str(exc)
+    elif low.endswith((".tar.gz", ".tgz")):
+        try:
+            with tarfile.open(path, "r:gz") as tf:
+                tf.getmembers()
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            return False, f"corrupt gzip tar archive: {exc}"
+    elif low.endswith(".tar.xz"):
+        res = subprocess.run(
+            ["/usr/bin/tar", "-tJf", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False, f"corrupt xz tar archive: {(res.stderr or '').strip()[:120]}"
+    elif low.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    return False, f"corrupt zip member: {bad}"
+        except (zipfile.BadZipFile, OSError) as exc:
+            return False, f"corrupt zip archive: {exc}"
+
+    return True, "ok"
+
+
 def download_with_progress(
     url: str,
     dest: Path,
@@ -474,54 +560,81 @@ def download_with_progress(
     label: str,
     pct_start: float = 0.0,
     pct_end: float = 100.0,
+    expected_sha256: str | None = None,
 ) -> Path:
-    """Download ``url`` to ``dest`` while emitting structured byte-level progress."""
+    """Download ``url`` to ``dest`` with progress reporting and integrity/SHA-256 verification."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 1024:
-        emit_progress(pct_end, f"Using cached {label}")
-        return dest
+    if dest.is_file():
+        ok, reason = verify_downloaded_artifact(dest, expected_sha256=expected_sha256)
+        if ok:
+            emit_progress(pct_end, f"Using verified cached {label}")
+            return dest
+        emit_progress(pct_start, f"Cached {label} invalid ({reason}); re-downloading...")
+        dest.unlink(missing_ok=True)
+        dest.with_name(dest.name + ".sha256").unlink(missing_ok=True)
 
-    # Reuse prior OpenBottle cache if available on the user's machine
-    legacy = Path.home() / "Library" / "Caches" / "OpenBottle" / dest.name
-    if legacy.is_file() and legacy.stat().st_size > 1024:
-        shutil.copy2(legacy, dest)
-        emit_progress(pct_end, f"Copied cached {label}")
-        return dest
-    legacy_inst = Path.home() / "Library" / "Caches" / "OpenBottle" / "installers" / dest.name
-    if legacy_inst.is_file() and legacy_inst.stat().st_size > 1024:
-        shutil.copy2(legacy_inst, dest)
-        emit_progress(pct_end, f"Copied cached {label}")
-        return dest
+    # Reuse prior OpenBottle cache only if it passes integrity validation
+    for legacy in (
+        Path.home() / "Library" / "Caches" / "OpenBottle" / dest.name,
+        Path.home() / "Library" / "Caches" / "OpenBottle" / "installers" / dest.name,
+    ):
+        if legacy.is_file():
+            ok, _ = verify_downloaded_artifact(legacy, expected_sha256=expected_sha256)
+            if ok:
+                shutil.copy2(legacy, dest)
+                dest.with_name(dest.name + ".sha256").write_text(
+                    file_sha256(dest) + "\n", encoding="utf-8"
+                )
+                emit_progress(pct_end, f"Copied verified cached {label}")
+                return dest
 
-    req = urllib.request.Request(url, headers={"User-Agent": "OpenGame/1.0 (macOS; arm64)"})
+    req = urllib.request.Request(url, headers={"User-Agent": "OpenGame/1.1 (macOS; arm64)"})
     tmp = dest.with_suffix(dest.suffix + ".part")
     emit_progress(pct_start, f"Connecting to download {label}...")
 
-    with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
-        total = int(resp.headers.get("Content-Length") or 0)
-        downloaded = 0
-        last_emit = 0.0
-        chunk_size = 256 * 1024
-        while True:
-            chunk = resp.read(chunk_size)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            now = time.monotonic()
-            if now - last_emit >= 0.25:
-                last_emit = now
-                mb_done = downloaded / (1024 * 1024)
-                if total > 0:
-                    mb_total = total / (1024 * 1024)
-                    frac = min(1.0, downloaded / total)
-                    pct = pct_start + frac * (pct_end - pct_start)
-                    emit_progress(pct, f"Downloading {label}: {mb_done:.1f} / {mb_total:.1f} MB")
-                else:
-                    emit_progress(pct_start, f"Downloading {label}: {mb_done:.1f} MB")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            last_emit = 0.0
+            chunk_size = 256 * 1024
+            while True:
+                chunk = resp.read(chunk_size)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                if now - last_emit >= 0.25:
+                    last_emit = now
+                    mb_done = downloaded / (1024 * 1024)
+                    if total > 0:
+                        mb_total = total / (1024 * 1024)
+                        frac = min(1.0, downloaded / total)
+                        pct = pct_start + frac * (pct_end - pct_start)
+                        emit_progress(pct, f"Downloading {label}: {mb_done:.1f} / {mb_total:.1f} MB")
+                    else:
+                        emit_progress(pct_start, f"Downloading {label}: {mb_done:.1f} MB")
+            if total > 0 and downloaded != total:
+                raise RuntimeErrorOpenGame(
+                    f"Truncated download for {label}: received {downloaded} of {total} bytes."
+                )
 
-    tmp.replace(dest)
-    emit_progress(pct_end, f"Downloaded {label}")
+        # Validate temp file using the target's extension rules before moving into place
+        probe_path = tmp.with_name(f".verify_{dest.name}")
+        tmp.replace(probe_path)
+        ok, reason = verify_downloaded_artifact(probe_path, expected_sha256=expected_sha256)
+        if not ok:
+            probe_path.unlink(missing_ok=True)
+            raise RuntimeErrorOpenGame(f"Downloaded {label} failed integrity verification: {reason}")
+        digest = file_sha256(probe_path)
+        probe_path.replace(dest)
+        dest.with_name(dest.name + ".sha256").write_text(digest + "\n", encoding="utf-8")
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    emit_progress(pct_end, f"Downloaded and verified {label}")
     return dest
 
 
@@ -626,8 +739,11 @@ def install_opengame_runtime(
     runtimes_dir: Path | None = None,
     cache_dir: Path | None = None,
     force: bool = False,
+    use_latest: bool = True,
 ) -> RuntimeInfo:
     """Download and assemble Wine 11.0 (primary) + Compatibility Core + DXMT + D3DMetal + DXVK."""
+    from opengame.updater import resolve_latest_runtime_assets, write_runtime_manifest
+
     rt_root = (runtimes_dir or default_runtimes_dir()).expanduser()
     cache = (cache_dir or default_cache_dir()).expanduser()
     cx24_target = rt_root / OPENGAME_CX24_NAME
@@ -643,33 +759,52 @@ def install_opengame_runtime(
             emit_progress(100.0, f"Runtime {inspected.name} is ready.")
             return inspected
 
+    cx24_url, cx24_arch, cx24_sha = ENGINE_CX24_URL, ENGINE_CX24_ARCHIVE, ENGINE_CX24_SHA256
+    w11_url, w11_arch, w11_sha = ENGINE_WINE11_URL, ENGINE_WINE11_ARCHIVE, ENGINE_WINE11_SHA256
+    tpl_url, tpl_arch, tpl_sha = TEMPLATE_URL, TEMPLATE_ARCHIVE, TEMPLATE_SHA256
+    dxmt_url, dxmt_arch, dxmt_ver, dxmt_sha = DXMT_URL, DXMT_ARCHIVE, "v0.80", DXMT_SHA256
+
+    if use_latest:
+        emit_progress(1.0, "Checking latest Wine, Template, and DXMT releases...")
+        resolved = resolve_latest_runtime_assets()
+        cx24_url, cx24_arch, cx24_sha = resolved["cx24"]["url"], resolved["cx24"]["name"], resolved["cx24"].get("sha256")
+        w11_url, w11_arch, w11_sha = resolved["wine11"]["url"], resolved["wine11"]["name"], resolved["wine11"].get("sha256")
+        tpl_url, tpl_arch, tpl_sha = resolved["template"]["url"], resolved["template"]["name"], resolved["template"].get("sha256")
+        dxmt_url, dxmt_arch = resolved["dxmt"]["url"], resolved["dxmt"]["name"]
+        dxmt_ver = resolved["dxmt"]["version"]
+        dxmt_sha = resolved["dxmt"].get("sha256")
+
     cx24_tar = download_with_progress(
-        ENGINE_CX24_URL,
-        cache / ENGINE_CX24_ARCHIVE,
+        cx24_url,
+        cache / cx24_arch,
         label="Wine 24.0.7 Compatibility Core",
         pct_start=2.0,
         pct_end=35.0,
+        expected_sha256=cx24_sha,
     )
     w11_tar = download_with_progress(
-        ENGINE_WINE11_URL,
-        cache / ENGINE_WINE11_ARCHIVE,
+        w11_url,
+        cache / w11_arch,
         label="Wine 11.0 Gaming Engine",
         pct_start=35.0,
         pct_end=60.0,
+        expected_sha256=w11_sha,
     )
     template_tar = download_with_progress(
-        TEMPLATE_URL,
-        cache / TEMPLATE_ARCHIVE,
+        tpl_url,
+        cache / tpl_arch,
         label="Graphics Frameworks (MoltenVK, D3DMetal, DXVK, GStreamer)",
         pct_start=60.0,
         pct_end=82.0,
+        expected_sha256=tpl_sha,
     )
     dxmt_tar = download_with_progress(
-        DXMT_URL,
-        cache / DXMT_ARCHIVE,
-        label="DXMT v0.80 Metal Backend",
+        dxmt_url,
+        cache / dxmt_arch,
+        label=f"DXMT {dxmt_ver} Metal Backend",
         pct_start=82.0,
         pct_end=88.0,
+        expected_sha256=dxmt_sha,
     )
 
     stage = cache / "assemble-runtime"
@@ -694,6 +829,8 @@ def install_opengame_runtime(
         else:
             tf.extractall(dxmt_extract)
     dxmt_v_dirs = [p for p in dxmt_extract.rglob("x86_64-unix") if p.is_dir()]
+    if not dxmt_v_dirs:
+        dxmt_v_dirs = [p for p in dxmt_extract.rglob("x86_64-windows") if p.is_dir()]
     dxmt_src = dxmt_v_dirs[0].parent if dxmt_v_dirs else None
 
     emit_progress(94.0, "Assembling Wine 24.0.7 Compatibility Core...")
@@ -704,6 +841,10 @@ def install_opengame_runtime(
         dxmt_src=dxmt_src,
         rt_root=rt_root,
         stage=stage,
+    )
+    write_runtime_manifest(
+        compat_rt.root,
+        {"dxmt_version": dxmt_ver, "dxmt_archive": dxmt_arch, "engine_archive": cx24_arch, "template_archive": tpl_arch},
     )
 
     primary = compat_rt
@@ -717,6 +858,11 @@ def install_opengame_runtime(
             rt_root=rt_root,
             stage=stage,
         )
+        write_runtime_manifest(
+            primary.root,
+            {"dxmt_version": dxmt_ver, "dxmt_archive": dxmt_arch, "engine_archive": w11_arch, "template_archive": tpl_arch},
+        )
+        primary = inspect_runtime_dir(primary.root) or primary
     else:
         existing_w11 = inspect_runtime_dir(w11_target)
         if existing_w11 is not None:
@@ -758,6 +904,14 @@ def inspect_runtime_dir(root: Path, source: str = "opengame") -> RuntimeInfo | N
     fw_dir = root / "Frameworks" if (root / "Frameworks").is_dir() else (
         root / "lib" if (root / "lib").is_dir() else None
     )
+    # Auto-recover any DXMT swap interrupted mid-rename (e.g. SIGKILL between wine -> wine.prev and wine.new -> wine)
+    if (root / "renderer" / "dxmt").is_dir() and not (root / "renderer" / "dxmt" / "wine").is_dir():
+        try:
+            from opengame.updater import recover_dxmt_swap
+
+            recover_dxmt_swap(root)
+        except Exception:
+            pass
     dxmt_wine = root / "renderer" / "dxmt" / "wine"
     if not dxmt_wine.is_dir():
         alt = root / "lib" / "dxmt" / "v0.80"
@@ -774,6 +928,18 @@ def inspect_runtime_dir(root: Path, source: str = "opengame") -> RuntimeInfo | N
     if not gst_plugins.is_dir():
         alt_gst = root / "lib" / "GStreamer.framework" / "Versions" / "1.0" / "lib" / "gstreamer-1.0"
         gst_plugins = alt_gst if alt_gst.is_dir() else None
+
+    manifest_dxmt: str | None = None
+    manifest_file = root / ".opengame_manifest.json"
+    if manifest_file.is_file():
+        try:
+            mdata = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(mdata, dict) and mdata.get("dxmt_version"):
+                manifest_dxmt = str(mdata["dxmt_version"])
+        except (OSError, json.JSONDecodeError):
+            pass
+    if manifest_dxmt is None and dxmt_wine and dxmt_wine.is_dir():
+        manifest_dxmt = "v0.80"
 
     return RuntimeInfo(
         name=root.name,
@@ -792,6 +958,7 @@ def inspect_runtime_dir(root: Path, source: str = "opengame") -> RuntimeInfo | N
         supports_msync=supports_msync,
         supports_ntdll_backend_vars=supports_ntdll_vars,
         d3dmetal_version=detect_d3dmetal_version(d3dm_ext if d3dm_ext.is_dir() else None),
+        dxmt_version=manifest_dxmt,
         source=source,
     )
 

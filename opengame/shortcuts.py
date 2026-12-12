@@ -435,6 +435,9 @@ def discover_bottle_apps(manager: BottleManager, bottle_name: str) -> list[Disco
                 icon_png=str(icon_png) if icon_png else None,
                 kind=kind,
                 profile_badge=resolved_prof.badge_label(),
+                anticheat_status=resolved_prof.anticheat_status,
+                anticheat_badge=resolved_prof.anticheat_badge,
+                anticheat_summary=resolved_prof.anticheat_summary,
             )
         )
 

@@ -226,6 +226,13 @@ class ResolvedGameProfile:
     dll_overrides: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
     user_override: dict[str, Any] | None = None
+    anticheat_status: str = "clear"
+    anticheat_badge: str = ""
+    anticheat_engines: list[str] = field(default_factory=list)
+    anticheat_summary: str = ""
+    gameplay_status: str = "untested"
+    mac_rating: str = "Untested"
+    cloud_alternative: str | None = None
 
     def badge_label(self) -> str:
         if self.is_store_or_system and self.source == "bottle":
@@ -262,6 +269,13 @@ class ResolvedGameProfile:
             "dll_overrides": dict(self.dll_overrides),
             "env": dict(self.env),
             "user_override": self.user_override,
+            "anticheat_status": self.anticheat_status,
+            "anticheat_badge": self.anticheat_badge,
+            "anticheat_engines": list(self.anticheat_engines),
+            "anticheat_summary": self.anticheat_summary,
+            "gameplay_status": self.gameplay_status,
+            "mac_rating": self.mac_rating,
+            "cloud_alternative": self.cloud_alternative,
         }
 
 
@@ -683,12 +697,23 @@ def _parse_rule_dict(item: dict[str, Any]) -> GameProfileRule | None:
 
 
 def load_community_profiles(profiles_dir: Path | None = None) -> list[GameProfileRule]:
-    """Load community/user JSON game profiles from `~/Library/Application Support/OpenGame/profiles`."""
+    """Load user drop-in and cloud-synced JSON profiles (user files take priority over cloud)."""
     pdir = profiles_dir or community_profiles_dir()
-    if not pdir.is_dir():
-        return []
+    candidate_files: list[Path] = []
+    if pdir.is_dir():
+        user_files = sorted(j for j in pdir.glob("*.json") if j.name != "cloud_profiles.json")
+        candidate_files.extend(user_files)
+        cloud_file = pdir / "cloud_profiles.json"
+        if cloud_file.is_file():
+            candidate_files.append(cloud_file)
+    # Bundled repository community seed acts as offline fallback when no explicit profiles_dir passed
+    if profiles_dir is None:
+        repo_seed = Path(__file__).resolve().parent.parent / "profiles" / "community_profiles.json"
+        if repo_seed.is_file() and repo_seed not in candidate_files:
+            candidate_files.append(repo_seed)
+
     rules: list[GameProfileRule] = []
-    for jpath in sorted(pdir.glob("*.json")):
+    for jpath in candidate_files:
         try:
             payload = json.loads(jpath.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -916,6 +941,14 @@ def resolve_game_profile(
     # individual game via Layer 3 (`Game Settings…`).
     effective_backend = auto_backend
 
+    from opengame.compat import check_game_anticheat
+
+    ac = check_game_anticheat(
+        p if p.is_file() else exe_path,
+        title=matched_title,
+        epic_app_name=epic_app_name,
+    )
+
     res = ResolvedGameProfile(
         exe_key=exe_key,
         exe_name=exe_name,
@@ -934,6 +967,13 @@ def resolve_game_profile(
         dll_overrides=dll_overrides,
         env=env_map,
         user_override=user_ov,
+        anticheat_status=ac.status,
+        anticheat_badge=ac.badge_label(),
+        anticheat_engines=list(ac.anti_cheats),
+        anticheat_summary=ac.summary if ac.status != "clear" else "",
+        gameplay_status=ac.gameplay_status,
+        mac_rating=ac.mac_rating,
+        cloud_alternative=ac.cloud_alternative,
     )
     if user_ov:
         _apply_user_override_to_resolved(res, user_ov)

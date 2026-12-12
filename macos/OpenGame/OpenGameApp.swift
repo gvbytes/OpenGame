@@ -68,6 +68,8 @@ struct ContentView: View {
                     switch state.selection {
                     case .install, .none:
                         InstallPackageView()
+                    case .games:
+                        AllGamesLibraryView()
                     case .bottle(let name):
                         if let bottle = state.bottles.first(where: { $0.name == name }) {
                             BottleWorkspaceView(bottle: bottle)
@@ -172,6 +174,16 @@ struct ContentView: View {
         }
         .sheet(item: $state.gameSettingsTarget) { target in
             GameSettingsSheet(target: target).environmentObject(state)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { state.redistSheetBottle != nil },
+                set: { if !$0 { state.redistSheetBottle = nil } }
+            )
+        ) {
+            if let bname = state.redistSheetBottle {
+                RedistManagerSheet(bottleName: bname).environmentObject(state)
+            }
         }
         .sheet(
             isPresented: Binding(

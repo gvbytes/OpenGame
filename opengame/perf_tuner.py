@@ -92,7 +92,7 @@ def detect_apple_silicon() -> AppleSiliconSpec:
 
     try:
         chip = subprocess.check_output(
-            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
             text=True,
             timeout=2.0,
         ).strip() or chip
@@ -102,7 +102,7 @@ def detect_apple_silicon() -> AppleSiliconSpec:
     try:
         mem_bytes = int(
             subprocess.check_output(
-                ["sysctl", "-n", "hw.memsize"],
+                ["/usr/sbin/sysctl", "-n", "hw.memsize"],
                 text=True,
                 timeout=2.0,
             ).strip()
@@ -113,7 +113,7 @@ def detect_apple_silicon() -> AppleSiliconSpec:
 
     try:
         io_out = subprocess.check_output(
-            ["ioreg", "-rc", "IOAccelerator"],
+            ["/usr/sbin/ioreg", "-rc", "IOAccelerator"],
             text=True,
             timeout=2.0,
         )

@@ -4,22 +4,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+
+# Ensure relocatable/standalone Python builds on macOS always find Apple's system CA bundle
+if not os.environ.get("SSL_CERT_FILE") and os.path.isfile("/etc/ssl/cert.pem"):
+    os.environ["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
 
 from opengame import __version__
 from opengame.bottle import BottleError, BottleManager
 from opengame.catalog import STORE_CATALOG, install_store_into_bottle, install_vcrun2022
+from opengame.compat import check_game_anticheat, sync_all_compat_feeds
 from opengame.epic import (
     epic_auth,
+    epic_import_game,
     epic_install_game,
     epic_launch_game,
     epic_list_games,
     epic_logout,
+    epic_move_game,
     epic_status,
+    epic_sync_saves,
+    epic_uninstall_game,
+    epic_verify_game,
 )
 from opengame.launcher import create_app_wrapper, open_bottle_shell, run_in_bottle
 from opengame.models import GraphicsBackend, SyncMode, WindowsVersion
+from opengame.redist import install_redist, list_bottle_redists
 from opengame.runtime import (
     RuntimeErrorOpenGame,
     clear_d3dmetal_shader_cache,
@@ -31,6 +43,7 @@ from opengame.runtime import (
     select_runtime,
 )
 from opengame.shortcuts import discover_bottle_apps
+from opengame.updater import check_engine_updates, rollback_dxmt_in_runtimes, update_dxmt_in_runtimes
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -172,6 +185,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_el = sub.add_parser("epic-launch", help="Launch an installed Epic game.")
     p_el.add_argument("app_name")
     p_el.add_argument("--bottle", default="EpicGames")
+    p_esync = sub.add_parser("epic-sync-saves", help="Sync Epic Games cloud saves for a title.")
+    p_esync.add_argument("app_name")
+    p_esync.add_argument("--bottle", default="EpicGames")
+    p_esync.add_argument("--direction", choices=["both", "upload", "download"], default="both")
+    p_esync.add_argument("--save-path", type=Path, default=None, help="Explicit local save folder path")
+    p_esync.add_argument("--accept-path", action="store_true", help="Accept Legendary's computed default save path")
+    p_ever = sub.add_parser("epic-verify", help="Verify (and optionally repair) an installed Epic game.")
+    p_ever.add_argument("app_name")
+    p_ever.add_argument("--repair", action="store_true")
+    p_eun = sub.add_parser("epic-uninstall", help="Uninstall an Epic game.")
+    p_eun.add_argument("app_name")
+    p_eun.add_argument("--keep-files", action="store_true")
+    p_eimp = sub.add_parser("epic-import", help="Import an existing Epic game folder without re-downloading.")
+    p_eimp.add_argument("app_name")
+    p_eimp.add_argument("path", type=Path)
+    p_eimp.add_argument("--disable-check", action="store_true")
+    p_emov = sub.add_parser("epic-move", help="Move an installed Epic game folder to a new destination.")
+    p_emov.add_argument("app_name")
+    p_emov.add_argument("dest", type=Path)
+
+    # Phase 1: Cloud Profiles, Anti-Cheat Pre-Flight, Dynamic Engine Updates, Redistributables
+    sub.add_parser("sync-profiles", help="Sync cloud compatibility profiles and Mac anti-cheat database.")
+
+    p_ac = sub.add_parser("anticheat-check", help="Check a game path, exe, or title for macOS anti-cheat compatibility.")
+    p_ac.add_argument("target", help="Executable path, game directory, or game title")
+    p_ac.add_argument("--title", default=None)
+    p_ac.add_argument("--epic-app", default=None)
+    p_ac.add_argument("--epic-namespace", default=None)
+    p_ac.add_argument("--steam-id", default=None)
+
+    sub.add_parser("check-updates", help="Check GitHub for newer DXMT, Wine, and Template engine releases.")
+    sub.add_parser("update-dxmt", help="Hot-update DXMT to the latest release across installed OpenGame runtimes.")
+    sub.add_parser("rollback-dxmt", help="Roll back DXMT to the previous backed-up version (wine.prev).")
+    sub.add_parser("all-games", help="List all installed Steam, Epic, and standalone games across all bottles.")
+
+    p_rlist = sub.add_parser("redists", help="List available and installed Windows redistributables for a bottle.")
+    p_rlist.add_argument("name", help="Bottle name")
+
+    p_rinst = sub.add_parser("install-redist", help="Install a Windows redistributable recipe into a bottle.")
+    p_rinst.add_argument("name", help="Bottle name")
+    p_rinst.add_argument(
+        "redist_id",
+        help="Recipe ID (gaming_essentials, vcrun2022, dxjun2010, dotnet8, media_codecs, corefonts)",
+    )
 
     p_tune = sub.add_parser("tune", help="Dynamically optimize UE4/UE5 game configs in a bottle for this Mac.")
     p_tune.add_argument("name", help="Bottle name")
@@ -479,6 +536,224 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "epic-launch":
             print(json.dumps(epic_launch_game(manager, args.app_name, bottle_name=args.bottle), indent=2))
+            return 0
+
+        if args.command == "epic-sync-saves":
+            print(
+                json.dumps(
+                    epic_sync_saves(
+                        manager,
+                        args.app_name,
+                        bottle_name=args.bottle,
+                        direction=args.direction,
+                        save_path=args.save_path,
+                        accept_path=args.accept_path,
+                    ),
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "epic-verify":
+            print(json.dumps(epic_verify_game(args.app_name, repair=args.repair), indent=2))
+            return 0
+
+        if args.command == "epic-uninstall":
+            print(json.dumps(epic_uninstall_game(args.app_name, keep_files=args.keep_files), indent=2))
+            return 0
+
+        if args.command == "epic-import":
+            print(
+                json.dumps(
+                    epic_import_game(args.app_name, args.path, disable_check=args.disable_check),
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "epic-move":
+            print(json.dumps(epic_move_game(args.app_name, args.dest), indent=2))
+            return 0
+
+        if args.command == "sync-profiles":
+            print(json.dumps(sync_all_compat_feeds(), indent=2))
+            return 0
+
+        if args.command == "anticheat-check":
+            rep = check_game_anticheat(
+                args.target,
+                title=args.title or (None if Path(args.target).exists() else args.target),
+                epic_app_name=args.epic_app,
+                epic_namespace=args.epic_namespace,
+                steam_app_id=args.steam_id,
+            )
+            print(json.dumps(rep.to_dict(), indent=2))
+            return 0
+
+        if args.command == "check-updates":
+            print(json.dumps(check_engine_updates(runtimes_dir=args.runtimes_dir), indent=2))
+            return 0
+
+        if args.command == "update-dxmt":
+            print(json.dumps(update_dxmt_in_runtimes(runtimes_dir=args.runtimes_dir), indent=2))
+            return 0
+
+        if args.command == "rollback-dxmt":
+            print(json.dumps(rollback_dxmt_in_runtimes(runtimes_dir=args.runtimes_dir), indent=2))
+            return 0
+
+        if args.command == "all-games":
+            from opengame.epic import _legendary_installed_json_path, recover_epic_move_journals
+            from opengame.game_profiles import resolve_game_profile
+
+            # Recover any interrupted move journals before indexing
+            recover_epic_move_journals()
+
+            # Index installed Epic games using real Path containment + registered executable
+            epic_entries: list[dict[str, object]] = []
+            inst_file = _legendary_installed_json_path()
+            if inst_file.is_file():
+                try:
+                    raw_epic = json.loads(inst_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_epic, dict):
+                        for app_id, entry in raw_epic.items():
+                            if isinstance(entry, dict) and entry.get("install_path"):
+                                idir = Path(str(entry["install_path"])).expanduser().resolve()
+                                exe_rel = str(entry.get("executable") or "").replace("\\", "/")
+                                reg_exe = (idir / exe_rel).resolve() if exe_rel else None
+                                epic_entries.append(
+                                    {
+                                        "app_name": str(app_id),
+                                        "title": str(entry.get("title") or app_id),
+                                        "install_dir": idir,
+                                        "install_path": str(entry["install_path"]),
+                                        "executable": exe_rel,
+                                        "registered_exe": reg_exe,
+                                        "supports_cloud_saves": bool(entry.get("save_path")),
+                                    }
+                                )
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+            def _match_epic_entry(candidate_exe: Path) -> dict[str, object] | None:
+                resolved_exe = candidate_exe.resolve()
+                # 1. Exact registered executable match wins unconditionally
+                for einfo in epic_entries:
+                    reg = einfo["registered_exe"]
+                    if isinstance(reg, Path) and resolved_exe == reg:
+                        return einfo
+                # 2. Strict Path containment (is_relative_to prevents Demo vs Demo2 collisions!)
+                contained: list[dict[str, object]] = []
+                for einfo in epic_entries:
+                    idir = einfo["install_dir"]
+                    if isinstance(idir, Path):
+                        try:
+                            if resolved_exe.is_relative_to(idir):
+                                contained.append(einfo)
+                        except ValueError:
+                            pass
+                if not contained:
+                    return None
+                # Deepest install directory wins if directories are nested
+                contained.sort(key=lambda e: len(e["install_dir"].parts), reverse=True)  # type: ignore[union-attr]
+                return contained[0]
+
+            unified: list[dict[str, object]] = []
+            seen_epic_ids: set[str] = set()
+            for b in manager.list_bottles():
+                bdir = manager.bottle_path(b.name)
+                log_file = bdir / "Logs" / "wine.log"
+                for app in discover_bottle_apps(manager, b.name):
+                    if app.kind == "store":
+                        continue
+                    exe_path_obj = Path(app.exe_path)
+                    matched_epic = _match_epic_entry(exe_path_obj)
+                    matched_epic_id = str(matched_epic["app_name"]) if matched_epic else None
+                    epic_cloud = bool(matched_epic["supports_cloud_saves"]) if matched_epic else False
+                    if matched_epic_id:
+                        seen_epic_ids.add(matched_epic_id)
+                    exe_low = str(exe_path_obj.resolve()).lower()
+                    source_kind = "epic" if matched_epic_id else ("steam" if "steamapps" in exe_low else "bottle")
+                    game_log = (bdir / "Logs" / f"epic_{matched_epic_id}.log") if matched_epic_id else log_file
+                    unified.append(
+                        {
+                            "id": f"{b.name}::{app.id}",
+                            "name": app.name,
+                            "bottle": b.name,
+                            "source": source_kind,
+                            "exe_path": app.exe_path,
+                            "args": app.args,
+                            "working_dir": app.working_dir,
+                            "icon_png": app.icon_png,
+                            "profile_badge": app.profile_badge,
+                            "anticheat_status": app.anticheat_status,
+                            "anticheat_badge": app.anticheat_badge,
+                            "anticheat_summary": app.anticheat_summary,
+                            "epic_app_name": matched_epic_id,
+                            "supports_cloud_saves": epic_cloud,
+                            "log_path": str(game_log if game_log.is_file() else log_file),
+                        }
+                    )
+
+            # Include installed Epic games whose folders live outside bottles (e.g. external SSD)
+            for einfo in epic_entries:
+                aid = str(einfo["app_name"])
+                if aid in seen_epic_ids:
+                    continue
+                title = str(einfo["title"])
+                exe_rel = str(einfo.get("executable") or "")
+                install_dir = Path(str(einfo["install_path"]))
+                exe_full = (install_dir / exe_rel) if exe_rel else install_dir
+                bdir = manager.bottle_path("EpicGames")
+                glog = bdir / "Logs" / f"epic_{aid}.log"
+                ac = check_game_anticheat(
+                    exe_full if exe_full.exists() else title,
+                    title=title,
+                    epic_app_name=aid,
+                )
+                badge = "D3DMetal"
+                if (bdir / "opengame.json").is_file():
+                    try:
+                        epic_cfg = manager.load_config("EpicGames")
+                        prof = resolve_game_profile(
+                            bdir,
+                            exe_full if exe_full.is_file() else title,
+                            epic_cfg,
+                            epic_app_name=aid,
+                        )
+                        badge = prof.badge_label() or badge
+                    except Exception:
+                        pass
+                unified.append(
+                    {
+                        "id": f"EpicGames::epic::{aid}",
+                        "name": title,
+                        "bottle": "EpicGames",
+                        "source": "epic",
+                        "exe_path": str(exe_full),
+                        "args": [],
+                        "working_dir": str(einfo["install_path"]),
+                        "icon_png": None,
+                        "profile_badge": badge,
+                        "anticheat_status": ac.status,
+                        "anticheat_badge": ac.badge_label(),
+                        "anticheat_summary": ac.summary if ac.status != "clear" else "",
+                        "epic_app_name": aid,
+                        "supports_cloud_saves": bool(einfo["supports_cloud_saves"]),
+                        "log_path": str(glog),
+                    }
+                )
+
+            unified.sort(key=lambda g: str(g["name"]).lower())
+            print(json.dumps(unified, indent=2))
+            return 0
+
+        if args.command == "redists":
+            print(json.dumps(list_bottle_redists(manager, args.name), indent=2))
+            return 0
+
+        if args.command == "install-redist":
+            print(json.dumps(install_redist(manager, args.name, args.redist_id), indent=2))
             return 0
 
         if args.command == "tune":

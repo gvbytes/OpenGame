@@ -395,7 +395,10 @@ struct EngineManagerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var diagnostics: DiagnosticsReport? = nil
+    @State private var updateInfo: EngineUpdateReport? = nil
+    @State private var syncInfo: CompatSyncReport? = nil
     @State private var isCheckingHealth: Bool = false
+    @State private var isCheckingUpdates: Bool = false
 
     private func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -411,7 +414,7 @@ struct EngineManagerSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("OpenGame Gaming Engines")
                         .font(.title2.bold())
-                    Text("Open-source Wine 11.0 + Compatibility Core + DXMT v0.80 + D3DMetal + MoltenVK")
+                    Text("Open-source Wine 11.0 + Compatibility Core + Dynamic DXMT + D3DMetal + MoltenVK")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -467,7 +470,9 @@ struct EngineManagerSheet: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             if rt.supports_msync { EnginePill(text: "MSync") }
-                            if rt.supports_dxmt { EnginePill(text: "DXMT") }
+                            if rt.supports_dxmt {
+                                EnginePill(text: rt.dxmt_version.map { "DXMT \($0)" } ?? "DXMT")
+                            }
                             if rt.supports_d3dmetal {
                                 EnginePill(text: rt.d3dmetal_version.map { "D3DMetal \($0)" } ?? "D3DMetal")
                             }
@@ -479,7 +484,104 @@ struct EngineManagerSheet: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .frame(minHeight: 130, maxHeight: 170)
+                .frame(minHeight: 115, maxHeight: 150)
+            }
+
+            // Dynamic Updates & Cloud Compatibility Sync
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("UPDATES & CLOUD COMPATIBILITY")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if updateInfo?.dxmt_update_available == true {
+                            Button("Update DXMT (\(updateInfo?.latest_dxmt ?? "Latest"))") {
+                                Task {
+                                    await state.updateDXMT()
+                                    updateInfo = await state.checkEngineUpdates()
+                                    diagnostics = await state.runDiagnostics()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(state.isBusy)
+                        } else {
+                            Button("Hot-Update DXMT") {
+                                Task {
+                                    await state.updateDXMT()
+                                    updateInfo = await state.checkEngineUpdates()
+                                    diagnostics = await state.runDiagnostics()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(state.isBusy || state.runtimes.isEmpty)
+                        }
+
+                        if updateInfo?.dxmt_rollback_available == true {
+                            Button("Rollback DXMT") {
+                                Task {
+                                    await state.rollbackDXMT()
+                                    updateInfo = await state.checkEngineUpdates()
+                                    diagnostics = await state.runDiagnostics()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(state.isBusy)
+                            .help("Restore previous DXMT version from renderer/dxmt/wine.prev")
+                        }
+
+                        Button(isCheckingUpdates ? "Checking…" : "Check Updates") {
+                            Task {
+                                isCheckingUpdates = true
+                                updateInfo = await state.checkEngineUpdates()
+                                isCheckingUpdates = false
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isCheckingUpdates || state.isBusy)
+
+                        Button("Sync Cloud Profiles") {
+                            Task {
+                                syncInfo = await state.syncCompatFeeds()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(state.isBusy)
+                    }
+
+                    HStack(spacing: 14) {
+                        if let u = updateInfo {
+                            Label(
+                                u.dxmt_update_available
+                                    ? "DXMT update available: \(u.installed_dxmt ?? "?") → \(u.latest_dxmt)"
+                                    : "DXMT up to date (\(u.latest_dxmt))",
+                                systemImage: u.dxmt_update_available ? "arrow.down.circle.fill" : "checkmark.circle.fill"
+                            )
+                            .foregroundStyle(u.dxmt_update_available ? .orange : .green)
+                            Text("Latest Template: \(u.latest_template)")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Click Check Updates to query latest DXMT & Wine releases on GitHub.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+
+                    if let s = syncInfo {
+                        Text(
+                            "Cloud sync complete — \(s.cloud_profiles.profiles_count) game profiles · \(s.anticheat_db.entries_count) Mac anti-cheat titles"
+                        )
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(4)
             }
 
             // System Health, Signatures & Cache Diagnostics
@@ -587,7 +689,7 @@ struct EngineManagerSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 680, height: 470)
+        .frame(width: 720, height: 560)
         .task {
             isCheckingHealth = true
             diagnostics = await state.runDiagnostics()
@@ -652,6 +754,7 @@ struct GameSettingsSheet: View {
                             Text(info.matched_title ?? "\(info.engine) (\(info.arch))")
                                 .font(.subheadline.weight(.semibold))
                             EnginePill(text: info.effective_backend.uppercased())
+                            EnginePill(text: "Gameplay: \(info.mac_rating)")
                             if info.source == "custom" {
                                 EnginePill(text: "Custom Override")
                             }
@@ -664,6 +767,37 @@ struct GameSettingsSheet: View {
                 }
                 .padding(10)
                 .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                if info.anticheat_status != "clear" && !info.anticheat_summary.isEmpty {
+                    let isBlocked = info.anticheat_status == "blocked"
+                    let isSupported = info.anticheat_status == "supported"
+                    let bannerTint: Color = isBlocked ? .red : (isSupported ? .green : .orange)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: isBlocked ? "xmark.shield.fill" : (isSupported ? "checkmark.shield.fill" : "exclamationmark.shield.fill"))
+                            .foregroundStyle(bannerTint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(info.anticheat_engines.isEmpty ? "Anti-Cheat Check" : info.anticheat_engines.joined(separator: ", "))
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(bannerTint)
+                                if let cloud = info.cloud_alternative {
+                                    Text("Cloud Option: \(cloud)")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(bannerTint.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(bannerTint)
+                                }
+                            }
+                            Text(info.anticheat_summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(bannerTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
             }
 
             Form {
@@ -761,6 +895,95 @@ struct GameSettingsSheet: View {
                 dllOverridesText = loaded.dll_overrides.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ";")
                 envVarsText = loaded.env.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ";")
             }
+            isLoading = false
+        }
+    }
+}
+
+struct RedistManagerSheet: View {
+    @EnvironmentObject private var state: OpenGameState
+    @Environment(\.dismiss) private var dismiss
+
+    let bottleName: String
+    @State private var items: [RedistItem] = []
+    @State private var isLoading: Bool = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Dependencies & Redistributables — \(bottleName)")
+                        .font(.title3.bold())
+                    Text("Official Windows game prerequisites installed cleanly without external winetricks.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if isLoading {
+                HStack {
+                    Spacer()
+                    ProgressView("Inspecting bottle dependencies…")
+                    Spacer()
+                }
+                .padding(28)
+            } else {
+                List(items) { item in
+                    HStack(spacing: 12) {
+                        Image(systemName: item.installed ? "checkmark.circle.fill" : "shippingbox.fill")
+                            .font(.title3)
+                            .foregroundStyle(item.installed ? .green : (item.id == "gaming_essentials" ? .orange : .blue))
+                            .frame(width: 24)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.name)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(item.category.uppercased())
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                                if item.download_mb > 0 {
+                                    Text("~\(item.download_mb) MB")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(item.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Button(item.installed ? "Reinstall" : "Install") {
+                            Task {
+                                await state.installRedist(bottle: bottleName, redistID: item.id, label: item.name)
+                                items = await state.fetchRedists(bottle: bottleName)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(state.isBusy)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(minHeight: 300)
+            }
+
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 650, height: 470)
+        .task {
+            items = await state.fetchRedists(bottle: bottleName)
             isLoading = false
         }
     }

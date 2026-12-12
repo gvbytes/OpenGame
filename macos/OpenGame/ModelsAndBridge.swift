@@ -61,11 +61,113 @@ struct RuntimeItem: Codable, Identifiable, Hashable {
     let root: String
     let wine_bin: String
     let supports_dxmt: Bool
+    var dxmt_version: String? = nil
     let supports_d3dmetal: Bool
     let d3dmetal_version: String?
     let supports_dxvk: Bool
     let supports_msync: Bool
     let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, version, root, wine_bin
+        case supports_dxmt, dxmt_version
+        case supports_d3dmetal, d3dmetal_version
+        case supports_dxvk, supports_msync, source
+    }
+}
+
+extension RuntimeItem {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        version = try c.decode(String.self, forKey: .version)
+        root = try c.decode(String.self, forKey: .root)
+        wine_bin = try c.decode(String.self, forKey: .wine_bin)
+        supports_dxmt = try c.decode(Bool.self, forKey: .supports_dxmt)
+        dxmt_version = try c.decodeIfPresent(String.self, forKey: .dxmt_version)
+        supports_d3dmetal = try c.decode(Bool.self, forKey: .supports_d3dmetal)
+        d3dmetal_version = try c.decodeIfPresent(String.self, forKey: .d3dmetal_version)
+        supports_dxvk = try c.decode(Bool.self, forKey: .supports_dxvk)
+        supports_msync = try c.decode(Bool.self, forKey: .supports_msync)
+        source = try c.decode(String.self, forKey: .source)
+    }
+}
+
+struct EngineUpdateReport: Codable {
+    let online: Bool
+    let updates_available: Bool
+    let dxmt_update_available: Bool
+    var dxmt_rollback_available: Bool = false
+    let engine_update_available: Bool
+    let installed_dxmt: String?
+    let latest_dxmt: String
+    let latest_wine11: String
+    let latest_template: String
+
+    enum CodingKeys: String, CodingKey {
+        case online, updates_available, dxmt_update_available, dxmt_rollback_available
+        case engine_update_available, installed_dxmt, latest_dxmt, latest_wine11, latest_template
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        online = try c.decode(Bool.self, forKey: .online)
+        updates_available = try c.decode(Bool.self, forKey: .updates_available)
+        dxmt_update_available = try c.decode(Bool.self, forKey: .dxmt_update_available)
+        dxmt_rollback_available = try c.decodeIfPresent(Bool.self, forKey: .dxmt_rollback_available) ?? false
+        engine_update_available = try c.decode(Bool.self, forKey: .engine_update_available)
+        installed_dxmt = try c.decodeIfPresent(String.self, forKey: .installed_dxmt)
+        latest_dxmt = try c.decode(String.self, forKey: .latest_dxmt)
+        latest_wine11 = try c.decode(String.self, forKey: .latest_wine11)
+        latest_template = try c.decode(String.self, forKey: .latest_template)
+    }
+}
+
+struct UnifiedGame: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let bottle: String
+    let source: String  // "steam" | "epic" | "bottle"
+    let exe_path: String
+    let args: [String]
+    let working_dir: String?
+    let icon_png: String?
+    let profile_badge: String
+    let anticheat_status: String
+    let anticheat_badge: String
+    let anticheat_summary: String
+    let epic_app_name: String?
+    let supports_cloud_saves: Bool
+    let log_path: String
+}
+
+struct CloudProfilesSyncInfo: Codable {
+    let online: Bool
+    let updated: Bool
+    let profiles_count: Int
+}
+
+struct AntiCheatSyncInfo: Codable {
+    let online: Bool
+    let updated: Bool
+    let entries_count: Int
+}
+
+struct CompatSyncReport: Codable {
+    let synced_at: Int
+    let cloud_profiles: CloudProfilesSyncInfo
+    let anticheat_db: AntiCheatSyncInfo
+}
+
+struct RedistItem: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let subtitle: String
+    let description: String
+    let category: String
+    let download_mb: Int
+    let installed: Bool
+    let installed_at: Int?
 }
 
 struct DiagnosticsHardware: Codable {
@@ -127,9 +229,13 @@ struct InstalledApp: Codable, Identifiable, Hashable {
     let icon_png: String?
     let kind: String
     var profile_badge: String = ""
+    var anticheat_status: String = "clear"
+    var anticheat_badge: String = ""
+    var anticheat_summary: String = ""
 
     enum CodingKeys: String, CodingKey {
         case id, name, exe_path, args, working_dir, icon_png, kind, profile_badge
+        case anticheat_status, anticheat_badge, anticheat_summary
     }
 }
 
@@ -144,6 +250,9 @@ extension InstalledApp {
         icon_png = try c.decodeIfPresent(String.self, forKey: .icon_png)
         kind = try c.decode(String.self, forKey: .kind)
         profile_badge = try c.decodeIfPresent(String.self, forKey: .profile_badge) ?? ""
+        anticheat_status = try c.decodeIfPresent(String.self, forKey: .anticheat_status) ?? "clear"
+        anticheat_badge = try c.decodeIfPresent(String.self, forKey: .anticheat_badge) ?? ""
+        anticheat_summary = try c.decodeIfPresent(String.self, forKey: .anticheat_summary) ?? ""
     }
 }
 
@@ -182,6 +291,53 @@ struct GameProfileInfo: Codable {
     let dll_overrides: [String: String]
     let env: [String: String]
     let user_override: UserGameOverridePayload?
+    var anticheat_status: String = "clear"
+    var anticheat_badge: String = ""
+    var anticheat_engines: [String] = []
+    var anticheat_summary: String = ""
+    var gameplay_status: String = "untested"
+    var mac_rating: String = "Untested"
+    var cloud_alternative: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case exe_key, exe_name, is_store_or_system, source, matched_title
+        case engine, arch, auto_backend, auto_reason, effective_backend, badge
+        case extra_args, advertise_avx, metal_hud, enable_dlss
+        case dll_overrides, env, user_override
+        case anticheat_status, anticheat_badge, anticheat_engines, anticheat_summary
+        case gameplay_status, mac_rating, cloud_alternative
+    }
+}
+
+extension GameProfileInfo {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        exe_key = try c.decode(String.self, forKey: .exe_key)
+        exe_name = try c.decode(String.self, forKey: .exe_name)
+        is_store_or_system = try c.decode(Bool.self, forKey: .is_store_or_system)
+        source = try c.decode(String.self, forKey: .source)
+        matched_title = try c.decodeIfPresent(String.self, forKey: .matched_title)
+        engine = try c.decode(String.self, forKey: .engine)
+        arch = try c.decode(String.self, forKey: .arch)
+        auto_backend = try c.decode(String.self, forKey: .auto_backend)
+        auto_reason = try c.decode(String.self, forKey: .auto_reason)
+        effective_backend = try c.decode(String.self, forKey: .effective_backend)
+        badge = try c.decode(String.self, forKey: .badge)
+        extra_args = try c.decode([String].self, forKey: .extra_args)
+        advertise_avx = try c.decodeIfPresent(Bool.self, forKey: .advertise_avx)
+        metal_hud = try c.decodeIfPresent(Bool.self, forKey: .metal_hud)
+        enable_dlss = try c.decodeIfPresent(Bool.self, forKey: .enable_dlss)
+        dll_overrides = try c.decode([String: String].self, forKey: .dll_overrides)
+        env = try c.decode([String: String].self, forKey: .env)
+        user_override = try c.decodeIfPresent(UserGameOverridePayload.self, forKey: .user_override)
+        anticheat_status = try c.decodeIfPresent(String.self, forKey: .anticheat_status) ?? "clear"
+        anticheat_badge = try c.decodeIfPresent(String.self, forKey: .anticheat_badge) ?? ""
+        anticheat_engines = try c.decodeIfPresent([String].self, forKey: .anticheat_engines) ?? []
+        anticheat_summary = try c.decodeIfPresent(String.self, forKey: .anticheat_summary) ?? ""
+        gameplay_status = try c.decodeIfPresent(String.self, forKey: .gameplay_status) ?? "untested"
+        mac_rating = try c.decodeIfPresent(String.self, forKey: .mac_rating) ?? "Untested"
+        cloud_alternative = try c.decodeIfPresent(String.self, forKey: .cloud_alternative)
+    }
 }
 
 enum PlatformArtwork {
@@ -239,6 +395,7 @@ private struct StreamEvent: Decodable {
 
 enum SidebarSelection: Hashable {
     case install
+    case games
     case bottle(String)
 }
 
@@ -249,6 +406,7 @@ final class OpenGameState: ObservableObject {
     @Published var runtimes: [RuntimeItem] = []
     @Published var stores: [StoreItem] = []
     @Published var scannedApps: [String: [InstalledApp]] = [:]
+    @Published var allGames: [UnifiedGame] = []
 
     @Published var isBusy: Bool = false
     @Published var progressPercent: Double? = nil
@@ -270,6 +428,7 @@ final class OpenGameState: ObservableObject {
     @Published var renameTargetBottle: String? = nil
     @Published var cloneTargetBottle: String? = nil
     @Published var gameSettingsTarget: GameSettingsSelection? = nil
+    @Published var redistSheetBottle: String? = nil
     private var launchingKeys: Set<String> = []
 
     private static func realWineWindowPIDs() -> [Int32] {
@@ -499,7 +658,7 @@ final class OpenGameState: ObservableObject {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: py)
-                proc.arguments = ["-u", "-m", "opengame.cli"] + args
+                proc.arguments = ["-B", "-u", "-m", "opengame.cli"] + args
 
                 var env = ProcessInfo.processInfo.environment
                 let fm = FileManager.default
@@ -531,7 +690,13 @@ final class OpenGameState: ObservableObject {
                         }
                     }
                 }
+                env.removeValue(forKey: "PYTHONHOME")
+                env.removeValue(forKey: "PYTHONUSERBASE")
+                if env["SSL_CERT_FILE"] == nil && fm.fileExists(atPath: "/etc/ssl/cert.pem") {
+                    env["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
+                }
                 env["PYTHONPATH"] = pyPath
+                env["PYTHONNOUSERSITE"] = "1"
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
                 proc.environment = env
@@ -624,9 +789,19 @@ final class OpenGameState: ObservableObject {
             for b in bottles {
                 await scanApps(for: b.name)
             }
+            await refreshAllGames()
         } catch {
             errorBanner = error.localizedDescription
             appendLog("Refresh error: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshAllGames() async {
+        do {
+            let out = try await runCLI(["all-games"])
+            allGames = try JSONDecoder().decode([UnifiedGame].self, from: Data(out.utf8))
+        } catch {
+            appendLog("all-games failed: \(error.localizedDescription)")
         }
     }
 
@@ -1167,6 +1342,235 @@ final class OpenGameState: ObservableObject {
         } catch {
             errorBanner = error.localizedDescription
             statusText = "GPTK import failed"
+        }
+    }
+
+    func checkEngineUpdates() async -> EngineUpdateReport? {
+        do {
+            let out = try await runCLI(["check-updates"])
+            return try JSONDecoder().decode(EngineUpdateReport.self, from: Data(out.utf8))
+        } catch {
+            appendLog("check-updates failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func updateDXMT() async {
+        isBusy = true
+        statusText = "Updating DXMT Metal backend to latest release..."
+        defer {
+            isBusy = false
+            progressPercent = nil
+        }
+        do {
+            let out = try await runCLI(["update-dxmt"], trackProgress: true)
+            await refreshAll()
+            if let data = out.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ver = obj["dxmt_version"] as? String {
+                statusText = "Updated DXMT to \(ver)"
+            } else {
+                statusText = "Updated DXMT backend"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "DXMT update failed"
+        }
+    }
+
+    func syncCompatFeeds() async -> CompatSyncReport? {
+        isBusy = true
+        statusText = "Syncing cloud game profiles and Mac anti-cheat database..."
+        defer { isBusy = false }
+        do {
+            let out = try await runCLI(["sync-profiles"])
+            let rep = try JSONDecoder().decode(CompatSyncReport.self, from: Data(out.utf8))
+            statusText = "Synced \(rep.cloud_profiles.profiles_count) profiles & \(rep.anticheat_db.entries_count) anti-cheat entries"
+            return rep
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "Compatibility sync failed"
+            return nil
+        }
+    }
+
+    func fetchRedists(bottle: String) async -> [RedistItem] {
+        do {
+            let out = try await runCLI(["redists", bottle])
+            return try JSONDecoder().decode([RedistItem].self, from: Data(out.utf8))
+        } catch {
+            appendLog("redists failed: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    func installRedist(bottle: String, redistID: String, label: String) async {
+        isBusy = true
+        statusText = "Installing \(label) into '\(bottle)'..."
+        defer {
+            isBusy = false
+            progressPercent = nil
+        }
+        do {
+            _ = try await runCLI(["install-redist", bottle, redistID], trackProgress: true)
+            statusText = "Installed \(label) into '\(bottle)'"
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "Failed to install \(label)"
+        }
+    }
+
+    func rollbackDXMT() async {
+        isBusy = true
+        statusText = "Rolling back DXMT to previous backed-up version..."
+        defer { isBusy = false }
+        do {
+            let out = try await runCLI(["rollback-dxmt"])
+            await refreshAll()
+            if let data = out.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ver = obj["dxmt_version"] as? String {
+                statusText = "Rolled back DXMT to \(ver)"
+            } else {
+                statusText = "Rolled back DXMT"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "DXMT rollback failed"
+        }
+    }
+
+    func launchUnifiedGame(_ game: UnifiedGame) async {
+        if let epicApp = game.epic_app_name, !epicApp.isEmpty {
+            let beforePIDs = Set(Self.realWineWindowPIDs())
+            statusText = "Launching \(game.name) via Epic..."
+            do {
+                _ = try await runCLI(["epic-launch", epicApp, "--bottle", game.bottle])
+                statusText = "Running \(game.name)"
+                watchAndActivateWineWindow(previousPIDs: beforePIDs)
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        } else {
+            let app = InstalledApp(
+                id: game.id,
+                name: game.name,
+                exe_path: game.exe_path,
+                args: game.args,
+                working_dir: game.working_dir,
+                icon_png: game.icon_png,
+                kind: "app",
+                profile_badge: game.profile_badge,
+                anticheat_status: game.anticheat_status,
+                anticheat_badge: game.anticheat_badge,
+                anticheat_summary: game.anticheat_summary
+            )
+            await runApp(bottle: game.bottle, app: app)
+        }
+    }
+
+    func epicSyncSaves(appName: String, bottle: String, title: String, direction: String = "both", savePath: String? = nil) async {
+        isBusy = true
+        statusText = "Syncing Epic cloud saves for \(title)..."
+        defer {
+            isBusy = false
+            progressPercent = nil
+        }
+        do {
+            var cmd = ["epic-sync-saves", appName, "--bottle", bottle, "--direction", direction]
+            if let sp = savePath, !sp.isEmpty {
+                cmd += ["--save-path", sp]
+            } else {
+                cmd.append("--accept-path")
+            }
+            let out = try await runCLI(cmd, trackProgress: true)
+            if let data = out.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let st = obj["status"] as? String {
+                let reason = (obj["reason"] as? String) ?? ""
+                switch st {
+                case "downloaded":
+                    statusText = "Downloaded cloud saves for \(title)"
+                case "uploaded":
+                    statusText = "Uploaded local saves for \(title)"
+                case "up_to_date":
+                    statusText = "Cloud saves for \(title) are already up to date"
+                case "needs_save_path":
+                    errorBanner = "Save path not set for \(title). \(reason)"
+                    statusText = "Cloud save sync skipped — save path required"
+                case "no_saves":
+                    statusText = "No local or cloud saves found for \(title)"
+                default:
+                    statusText = "Cloud save sync skipped for \(title) (nothing transferred)"
+                }
+            } else {
+                statusText = "Finished cloud save check for \(title)"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "Cloud save sync failed for \(title)"
+        }
+    }
+
+    func epicVerifyRepair(appName: String, title: String, repair: Bool = true) async {
+        isBusy = true
+        statusText = repair ? "Verifying & repairing \(title)..." : "Verifying files for \(title)..."
+        defer {
+            isBusy = false
+            progressPercent = nil
+        }
+        do {
+            var cmd = ["epic-verify", appName]
+            if repair { cmd.append("--repair") }
+            let out = try await runCLI(cmd, trackProgress: true)
+            if let data = out.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let verified = (obj["verified"] as? Bool) ?? false
+                let repaired = (obj["repaired"] as? Bool) ?? false
+                let corrupted = (obj["corrupted_files"] as? Int) ?? 0
+                let missing = (obj["missing_files"] as? Int) ?? 0
+                if repaired {
+                    statusText = "Repaired and verified \(title)"
+                } else if verified {
+                    statusText = "Verified \(title) — all files intact"
+                } else {
+                    errorBanner = "\(title) verification failed: \(corrupted) corrupted, \(missing) missing file(s)."
+                    statusText = "Verification found damaged files in \(title)"
+                }
+            } else {
+                statusText = "Finished verification for \(title)"
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "Verification failed for \(title)"
+        }
+    }
+
+    func epicMoveGame(appName: String, title: String, destDir: String) async {
+        isBusy = true
+        statusText = "Moving \(title) to \(URL(fileURLWithPath: destDir).lastPathComponent)..."
+        defer {
+            isBusy = false
+            progressPercent = nil
+        }
+        do {
+            _ = try await runCLI(["epic-move", appName, destDir], trackProgress: true)
+            await refreshAll()
+            statusText = "Moved \(title) safely"
+        } catch {
+            errorBanner = error.localizedDescription
+            statusText = "Move failed for \(title)"
+        }
+    }
+
+    func openLaunchLog(path: String, fallbackBottle: String) {
+        let logURL = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.open(logURL)
+        } else if let b = bottles.first(where: { $0.name == fallbackBottle }) {
+            openBottleLog(b)
+        } else {
+            statusText = "No launch log written yet for this game"
         }
     }
 

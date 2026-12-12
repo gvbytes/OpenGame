@@ -100,6 +100,7 @@ class RuntimeInfo:
     supports_msync: bool = False
     supports_ntdll_backend_vars: bool = False
     d3dmetal_version: str | None = None
+    dxmt_version: str | None = None
     source: str = "opengame"
 
     def to_dict(self) -> dict[str, Any]:
@@ -110,6 +111,7 @@ class RuntimeInfo:
             "wine_bin": str(self.wine_bin),
             "wineserver_bin": str(self.wineserver_bin),
             "supports_dxmt": self.dxmt_wine_dir is not None,
+            "dxmt_version": self.dxmt_version,
             "supports_d3dmetal": self.d3dmetal_wine_dir is not None,
             "d3dmetal_version": self.d3dmetal_version,
             "supports_dxvk": self.dxvk_wine_dir is not None,
@@ -130,6 +132,9 @@ class DiscoveredApp:
     icon_png: str | None = None
     kind: str = "app"
     profile_badge: str = ""
+    anticheat_status: str = "clear"
+    anticheat_badge: str = ""
+    anticheat_summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

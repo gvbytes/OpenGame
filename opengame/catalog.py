@@ -222,6 +222,8 @@ STORE_CATALOG: list[StoreEntry] = [
 VCREDIST_X64_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 VCREDIST_X86_URL = "https://aka.ms/vs/17/release/vc_redist.x86.exe"
 ROCKSTAR_SOCIAL_CLUB_URL = "https://patches.rockstargames.com/prod/socialclub/Social-Club-Setup.exe"
+# Windows installer success codes (plus POSIX/Wine 8-bit truncated forms: 3010&0xFF=194, 1638&0xFF=102)
+VALID_WINDOWS_INSTALLER_RCS = frozenset({0, 3010, 194, 1638, 102})
 
 
 def _flush_wineserver(manager: BottleManager, cfg) -> None:
@@ -275,13 +277,15 @@ def install_vcrun2022(
         pct_end=pct_start + (mid - pct_start) * 0.6,
     )
     emit_progress(mid * 0.85, "Installing Visual C++ 2022 (x64)...")
-    run_in_bottle(
+    rc64 = run_in_bottle(
         manager,
         bottle_name,
         str(vc64),
         args=["/install", "/quiet", "/norestart"],
         wait=True,
     )
+    if rc64 not in VALID_WINDOWS_INSTALLER_RCS:
+        raise BottleError(f"Visual C++ 2022 (x64) installer failed with exit code {rc64}")
 
     vc86 = download_with_progress(
         VCREDIST_X86_URL,
@@ -291,13 +295,15 @@ def install_vcrun2022(
         pct_end=mid + (pct_end - mid) * 0.6,
     )
     emit_progress(pct_end, "Installing Visual C++ 2022 (x86)...")
-    run_in_bottle(
+    rc86 = run_in_bottle(
         manager,
         bottle_name,
         str(vc86),
         args=["/install", "/quiet", "/norestart"],
         wait=True,
     )
+    if rc86 not in VALID_WINDOWS_INSTALLER_RCS:
+        raise BottleError(f"Visual C++ 2022 (x86) installer failed with exit code {rc86}")
 
 
 def install_store_into_bottle(

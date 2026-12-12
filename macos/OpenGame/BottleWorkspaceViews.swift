@@ -315,6 +315,17 @@ private struct ProgramIconTile: View {
                     .background(Color.primary.opacity(0.06), in: Capsule())
                     .foregroundStyle(.tertiary)
             }
+
+            if app.anticheat_status == "blocked" || app.anticheat_status == "warning" {
+                let isBlocked = app.anticheat_status == "blocked"
+                Text(app.anticheat_badge.isEmpty ? (isBlocked ? "AC BLOCKED" : "AC WARNING") : app.anticheat_badge)
+                    .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((isBlocked ? Color.red : Color.orange).opacity(0.16), in: Capsule())
+                    .foregroundStyle(isBlocked ? Color.red : Color.orange)
+                    .help(app.anticheat_summary)
+            }
         }
         .padding(.vertical, 12)
         .padding(.horizontal, 10)
@@ -658,8 +669,8 @@ private struct BottleInspectorSidebar: View {
                     InspectorActionButton(title: "Open Shell", icon: "applescript") {
                         Task { await state.openBottleShell(bottle.name) }
                     }
-                    InspectorActionButton(title: "Install Missing Dependencies (VC++)", icon: "wrench.and.screwdriver") {
-                        Task { await state.installVCRun(bottle: bottle.name) }
+                    InspectorActionButton(title: "Dependencies & Redistributables…", icon: "wrench.and.screwdriver") {
+                        state.redistSheetBottle = bottle.name
                     }
                     InspectorActionButton(title: "Repair & Clear Web Caches", icon: "bandage") {
                         Task { await state.repairBottle(bottle.name) }

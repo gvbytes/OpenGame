@@ -44,6 +44,30 @@ struct OpenGameSidebarView: View {
                     }
                     .padding(.vertical, 2)
                     .tag(SidebarSelection.install)
+
+                    HStack(spacing: 9) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.blue.opacity(0.18))
+                                .frame(width: 24, height: 24)
+                            Image(systemName: "gamecontroller.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.blue)
+                        }
+                        Text("All Games")
+                            .fontWeight(.medium)
+                        Spacer()
+                        if !state.allGames.isEmpty {
+                            Text("\(state.allGames.count)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .tag(SidebarSelection.games)
                 }
 
                 Section("BOTTLES") {
@@ -842,5 +866,260 @@ struct StoreIconBadge: View {
                     .foregroundStyle(.primary)
             }
         }
+    }
+}
+
+struct AllGamesLibraryView: View {
+    @EnvironmentObject private var state: OpenGameState
+    @State private var searchText: String = ""
+    @State private var sourceFilter: String = "all"
+
+    private var filteredGames: [UnifiedGame] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return state.allGames.filter { game in
+            let matchesSource = (sourceFilter == "all") || (game.source == sourceFilter)
+            let matchesQuery = q.isEmpty
+                || game.name.lowercased().contains(q)
+                || game.bottle.lowercased().contains(q)
+            return matchesSource && matchesQuery
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("ALL INSTALLED GAMES")
+                            .font(.system(size: 12, weight: .black, design: .monospaced))
+                            .tracking(1.0)
+                        Text("Launch, tune settings, verify Epic files, sync cloud saves, and inspect logs from one shelf.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    Picker("", selection: $sourceFilter) {
+                        Text("All (\(state.allGames.count))").tag("all")
+                        Text("Steam").tag("steam")
+                        Text("Epic").tag("epic")
+                        Text("Standalone").tag("bottle")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Filter games…", text: $searchText)
+                            .textFieldStyle(.plain)
+                            .font(.subheadline)
+                            .frame(width: 150)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+
+                if filteredGames.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "gamecontroller")
+                            .font(.system(size: 38))
+                            .foregroundStyle(.secondary)
+                        Text(state.allGames.isEmpty ? "No games installed yet" : "No games match your filter")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                        Text("Install Steam or Epic Games from the Launcher Shelf, or drop a Windows .exe installer into any bottle.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Open Launcher Shelf") {
+                            state.selection = .install
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14)], spacing: 14) {
+                        ForEach(filteredGames) { game in
+                            UnifiedGameCard(game: game)
+                        }
+                    }
+                }
+            }
+            .padding(24)
+        }
+        .navigationTitle("All Games")
+        .task {
+            await state.refreshAllGames()
+        }
+    }
+}
+
+private struct UnifiedGameCard: View {
+    @EnvironmentObject private var state: OpenGameState
+    let game: UnifiedGame
+    @State private var isHovered: Bool = false
+
+    private var sourceLabel: String {
+        switch game.source {
+        case "steam": return "STEAM"
+        case "epic": return "EPIC"
+        default: return "STANDALONE"
+        }
+    }
+
+    private var asInstalledApp: InstalledApp {
+        InstalledApp(
+            id: game.id,
+            name: game.name,
+            exe_path: game.exe_path,
+            args: game.args,
+            working_dir: game.working_dir,
+            icon_png: game.icon_png,
+            kind: "app",
+            profile_badge: game.profile_badge,
+            anticheat_status: game.anticheat_status,
+            anticheat_badge: game.anticheat_badge,
+            anticheat_summary: game.anticheat_summary
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Group {
+                    if let pngPath = game.icon_png, let nsImg = NSImage(contentsOfFile: pngPath) {
+                        Image(nsImage: nsImg)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                            Image(systemName: "gamecontroller.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .frame(width: 48, height: 48)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(game.name)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(sourceLabel)
+                            .font(.system(size: 9, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.blue.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.blue)
+                        Text(game.bottle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if !game.profile_badge.isEmpty {
+                            Text(game.profile_badge.uppercased())
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if game.anticheat_status == "blocked" || game.anticheat_status == "warning" {
+                        let isBlocked = game.anticheat_status == "blocked"
+                        Text(game.anticheat_badge.isEmpty ? (isBlocked ? "AC BLOCKED" : "AC OFFLINE ONLY") : game.anticheat_badge)
+                            .font(.system(size: 8.5, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background((isBlocked ? Color.red : Color.orange).opacity(0.15), in: Capsule())
+                            .foregroundStyle(isBlocked ? Color.red : Color.orange)
+                            .help(game.anticheat_summary)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await state.launchUnifiedGame(game) }
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(state.isBusy)
+
+                Button {
+                    state.openGameSettings(bottle: game.bottle, app: asInstalledApp)
+                } label: {
+                    Label("Settings", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+
+                Menu {
+                    Button {
+                        state.openLaunchLog(path: game.log_path, fallbackBottle: game.bottle)
+                    } label: {
+                        Label("View Launch Log", systemImage: "doc.text.magnifyingglass")
+                    }
+
+                    if let epicApp = game.epic_app_name, !epicApp.isEmpty {
+                        Divider()
+                        Button {
+                            Task { await state.epicSyncSaves(appName: epicApp, bottle: game.bottle, title: game.name) }
+                        } label: {
+                            Label("Sync Epic Cloud Saves", systemImage: "icloud.and.arrow.up")
+                        }
+                        Button {
+                            Task { await state.epicVerifyRepair(appName: epicApp, title: game.name, repair: true) }
+                        } label: {
+                            Label("Verify & Repair Files", systemImage: "checkmark.shield")
+                        }
+                        Button {
+                            let panel = NSOpenPanel()
+                            panel.title = "Choose Destination Folder for \(game.name)"
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let u = panel.url {
+                                Task { await state.epicMoveGame(appName: epicApp, title: game.name, destDir: u.path) }
+                            }
+                        } label: {
+                            Label("Move Game Folder…", systemImage: "folder.badge.gearshape")
+                        }
+                    }
+
+                    Divider()
+                    Button {
+                        Task { await state.createWrapper(bottle: game.bottle, app: asInstalledApp) }
+                    } label: {
+                        Label("Create macOS .app Shortcut", systemImage: "app.badge")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14))
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 24)
+                .disabled(state.isBusy)
+            }
+        }
+        .padding(14)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isHovered ? Color.orange.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .onHover { isHovered = $0 }
     }
 }

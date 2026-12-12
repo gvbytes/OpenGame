@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-12",
+  "description": "OpenGame cloud-synced recommended settings overrides (separate from gameplay verification status; non-overlapping with built-in rules).",
+  "profiles": [
+    {
+      "title": "Counter-Strike 2",
+      "exes": ["cs2.exe"],
+      "path_keywords": ["counter-strike"],
+      "graphics_backend": "dxmt",
+      "extra_args": ["-novid", "-high"],
+      "advertise_avx": true,
+      "notes": "Recommended settings: DXMT for lower DX11 latency (Valve VAC matchmaking supported; gameplay status tracked separately)."
+    },
+    {
+      "title": "Overwatch 2",
+      "exes": ["overwatch.exe"],
+      "graphics_backend": "dxmt",
+      "advertise_avx": true,
+      "notes": "Recommended settings: DXMT for smoother DX11 shader compilation on Apple Silicon."
+    },
+    {
+      "title": "Grand Theft Auto V Enhanced",
+      "exes": ["gta5_enhanced.exe"],
+      "graphics_backend": "d3dmetal",
+      "enable_dlss": true,
+      "advertise_avx": true,
+      "notes": "Recommended settings: D3DMetal + MetalFX DLSS for Story Mode (BattlEye blocks GTA Online)."
+    },
+    {
+      "title": "Monster Hunter Wilds",
+      "exes": ["monsterhunterwilds.exe"],
+      "graphics_backend": "d3dmetal",
+      "enable_dlss": true,
+      "advertise_avx": true,
+      "notes": "Recommended settings: RE Engine DX12 requires AVX advertisement and D3DMetal."
+    }
+  ]
+}
